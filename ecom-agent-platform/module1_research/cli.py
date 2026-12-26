@@ -92,7 +92,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.clear_cache:
         cleared = tools.clear_caches(include_disk=True)
         print(f"已清空缓存：内存 {cleared['memory']} 条、结果缓存 {cleared['result_cache']} 条、"
-              f"品牌缓存 {cleared['brand_cache']} 条")
+              f"品牌缓存 {cleared['brand_cache']} 条、失败负缓存 {cleared['negative_cache']} 条")
         return 0
     llm = None if args.no_llm else LLMClient(tools.settings)
     history: list[dict[str, Any]] = []
@@ -133,7 +133,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if arg.strip().lower() == "clear":
                     cleared = tools.clear_caches(include_disk=True)
                     print(f"已清空缓存：内存 {cleared['memory']} 条、结果缓存 {cleared['result_cache']} 条、"
-                          f"品牌缓存 {cleared['brand_cache']} 条")
+                          f"品牌缓存 {cleared['brand_cache']} 条、失败负缓存 {cleared['negative_cache']} 条")
                 else:
                     print(json.dumps(tools.cache_overview(), ensure_ascii=False, indent=2))
             else:

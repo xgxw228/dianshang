@@ -310,12 +310,21 @@ def _module_hero(tag: str, title: str, subtitle: str, page_label: str) -> None:
 
 
 def _clear_local_caches() -> None:
-    """清内存缓存 + 磁盘结果缓存 + 品牌缓存（只影响本地缓存，不动项目文件）。"""
+    """清内存缓存 + 磁盘结果缓存 + 品牌缓存 + 失败负缓存，并清掉页面上的旧调研结果与交接数据（不动项目文件）。"""
     old_cache = st.session_state.get("m1_cache")
     memory_cleared = old_cache.clear() if old_cache is not None else 0
     st.session_state["m1_cache"] = TTLCache(get_settings().cache_ttl_hours)
+    dropped_view = False
+    for key in ("m1_last", "m1_handoff"):
+        if key in st.session_state:
+            del st.session_state[key]
+            dropped_view = True
     cleared = ResearchTools(online=False).clear_caches()
-    st.success(f"已清空：内存 {memory_cleared} 条 / 结果缓存 {cleared['result_cache']} 条 / 品牌缓存 {cleared['brand_cache']} 条")
+    st.success(
+        f"已清空：内存 {memory_cleared} 条 / 结果缓存 {cleared['result_cache']} 条 / "
+        f"品牌缓存 {cleared['brand_cache']} 条 / 失败负缓存 {cleared['negative_cache']} 条"
+        + ("；页面旧结果与交接数据已清除" if dropped_view else "")
+    )
 
 
 def _render_sidebar() -> None:
@@ -341,7 +350,7 @@ def _render_sidebar() -> None:
                         st.rerun()
         st.markdown('<div class="side-cache-label">本地缓存</div>', unsafe_allow_html=True)
         if st.button("清空本地缓存", key="m1_clear_cache",
-                     help="清空内存缓存、磁盘结果缓存（6 小时 TTL）与品牌缓存（30 天 TTL）；下次点「开始调研」会重新真实抓取"):
+                     help="清空内存缓存、磁盘结果缓存（6 小时 TTL）、品牌缓存（30 天 TTL）与失败负缓存（10 分钟），并清除页面上的旧调研结果与交接数据；下次点「开始调研」会重新真实抓取"):
             _clear_local_caches()
 
 

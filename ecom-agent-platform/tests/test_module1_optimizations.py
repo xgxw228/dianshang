@@ -472,6 +472,26 @@ class CacheManagementTest(unittest.TestCase):
             self.assertFalse(bc_path.exists())
             self.assertEqual(tools.cache_overview()["result_cache"]["entries"], 0)
 
+    def test_clear_caches_also_clears_failed_negative_caches(self):
+        """清空本地缓存同时清掉搜索建议/评论/品牌三个失败负缓存（否则立刻重跑仍拿演示兜底）。"""
+        import module1_research.tools as tools_mod
+        from module1_research.tools import ResearchTools
+
+        tools_mod._SUGGESTION_NEG_CACHE.clear()
+        tools_mod._REVIEW_NEG_CACHE.clear()
+        tools_mod._BRAND_NEG_CACHE.clear()
+        future = time.time() + 600
+        tools_mod._SUGGESTION_NEG_CACHE[("猫砂", "US")] = (future, "建议抓取失败")
+        tools_mod._REVIEW_NEG_CACHE[("US", "B0NEG00001")] = (future, "评论抓取失败")
+        tools_mod._BRAND_NEG_CACHE[("US", "B0NEG00002")] = (future, "品牌抓取失败")
+
+        tools = ResearchTools(online=False, result_cache=False, brand_cache=False)
+        cleared = tools.clear_caches(include_disk=False)
+        self.assertEqual(cleared["negative_cache"], 3)
+        self.assertEqual(len(tools_mod._SUGGESTION_NEG_CACHE), 0)
+        self.assertEqual(len(tools_mod._REVIEW_NEG_CACHE), 0)
+        self.assertEqual(len(tools_mod._BRAND_NEG_CACHE), 0)
+
 
 class BrandLimitCacheKeyTest(unittest.TestCase):
     """结果缓存键含 crawler_brand_limit（2026-12-26 补）：改配置不命中旧样本缓存。"""

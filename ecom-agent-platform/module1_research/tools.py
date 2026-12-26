@@ -57,22 +57,28 @@ _BRAND_NEG_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 _BRAND_NEG_LOCK = threading.Lock()
 
 
-def clear_brand_negative_cache() -> None:
-    """清空详情页品牌抓取的失败负缓存（测试 / 手动刷新用）。"""
+def clear_brand_negative_cache() -> int:
+    """清空详情页品牌抓取的失败负缓存（测试 / 手动刷新用）；返回清掉的条数。"""
     with _BRAND_NEG_LOCK:
+        n = len(_BRAND_NEG_CACHE)
         _BRAND_NEG_CACHE.clear()
+    return n
 
 
-def clear_review_negative_cache() -> None:
-    """清空评论抓取的失败负缓存（测试 / 手动刷新用）。"""
+def clear_review_negative_cache() -> int:
+    """清空评论抓取的失败负缓存（测试 / 手动刷新用）；返回清掉的条数。"""
     with _REVIEW_NEG_LOCK:
+        n = len(_REVIEW_NEG_CACHE)
         _REVIEW_NEG_CACHE.clear()
+    return n
 
 
-def clear_suggestion_negative_cache() -> None:
-    """清空搜索建议的失败负缓存（测试 / 手动刷新用）。"""
+def clear_suggestion_negative_cache() -> int:
+    """清空搜索建议的失败负缓存（测试 / 手动刷新用）；返回清掉的条数。"""
     with _SUGGESTION_NEG_LOCK:
+        n = len(_SUGGESTION_NEG_CACHE)
         _SUGGESTION_NEG_CACHE.clear()
+    return n
 
 
 def fetch_suggestions_throttled(keyword: str, marketplace: str = "US", refresh: bool = False) -> tuple[list[str], str]:
@@ -298,11 +304,20 @@ class ResearchTools:
         }
 
     def clear_caches(self, include_disk: bool = True) -> dict[str, int]:
-        """清空内存 TTL 缓存；include_disk=True 时一并清空并删除磁盘上的结果/品牌缓存文件。
+        """清空内存 TTL 缓存与失败负缓存；include_disk=True 时一并清空并删除磁盘上的结果/品牌缓存文件。
 
+        失败负缓存（搜索建议 / 评论 / 品牌详情页，10 分钟 TTL）始终一并清空——
+        否则「清空本地缓存」后马上再点调研，仍会命中失败负缓存拿演示数据兜底。
         返回各类清掉的条数；磁盘缓存被关闭（off）时对应项为 0。
         """
-        out = {"memory": self.cache.clear(), "result_cache": 0, "brand_cache": 0}
+        out = {
+            "memory": self.cache.clear(),
+            "result_cache": 0,
+            "brand_cache": 0,
+            "negative_cache": clear_suggestion_negative_cache()
+            + clear_review_negative_cache()
+            + clear_brand_negative_cache(),
+        }
         if not include_disk:
             return out
         rc = self._get_result_cache()
