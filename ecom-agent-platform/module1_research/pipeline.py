@@ -1,0 +1,341 @@
+"""模块一 选品调研 —— 完整调研 Pipeline（FR-003）。
+
+固定 9 阶段顺序：市场概览 → 趋势分析 → 类目穿透 → 竞品分析 → 评论分析 → 关键词研究 → 利润测算 → 供应商寻源 → 综合评分。
+规则：
+- 每个阶段独立 try/except：单阶段失败记录 failed 并继续，不中断整体（ACC-021）；
+- 趋势方向为 down 且样本充足（非零月份占比 ≥ 60%）→ 建议放弃并跳过后续阶段（9.1.1）；
+- 趋势低样本（非零月份占比 < 60%）→ 只标「低样本」、置信度 Low，方向仅作参考，不触发提前终止；
+- 利润率 < 目标利润率（默认 25%）→ 建议调整定价或放弃并跳过后续阶段（9.1.2）；
+- 评论分析复用竞品阶段提取的 ASIN 列表；
+- 最后生成结构化报告（FR-013），提前终止时也输出已得部分并说明终止原因。
+"""
+from __future__ import annotations
+
+import statistics
+import time
+from datetime import datetime
+from typing import Any, Callable, Optional
+
+from core.llm import LLMClient
+from core.settings import get_settings
+from module1_research import report as report_mod
+from module1_research.common import DEMO_TAG, FX_TO_USD, FX_TO_USD_NOTE, MARKETPLACES, money, now_iso, to_usd
+from module1_research.scoring import derive_dimension_scores
+from module1_research.tools import ResearchTools
+
+STAGE_DEFS: list[tuple[str, str]] = [
+    ("market_overview", "市场概览"),
+    ("trend_analysis", "趋势分析"),
+    ("category_penetration", "类目穿透"),
+    ("competitor_analysis", "竞品分析"),
+    ("review_analysis", "评论分析"),
+    ("keyword_research", "关键词研究"),
+    ("profit_calculation", "利润测算"),
+    ("supplier_sourcing", "供应商寻源"),
+    ("overall_score", "综合评分"),
+]
+STAGE_KEYS = [k for k, _ in STAGE_DEFS]
+
+DEFAULT_PROFIT_INPUTS = {
+    "weight_lb": 1.2,
+    "dims_in": [9.0, 7.0, 5.0],
+    "default_selling_price": 39.99,
+}
+
+
+def _summary(stage_key: str, env: dict[str, Any]) -> str:
+    d = env["data"]
+    prefix = DEMO_TAG + " " if env.get("is_demo") else ""
+    if stage_key == "market_overview":
+        ps = d.get("price_stats", {})
+        ccy = ps.get("currency", "USD")
+        cr = d.get("brand_concentration")
+        cr_text = f"{cr * 100:.1f}%" if cr is not None else "—（未取得品牌，见说明）"
+        unknown_brand = int(d.get("brand_unknown_count") or 0)
+        if cr is not None and unknown_brand:
+            cr_text += f"（仅 {d['total_product_count'] - unknown_brand}/{d['total_product_count']} 个商品有品牌）"
+        return (f"{prefix}{d['total_product_count']} 个商品，均价 {money(ps.get('avg'), ccy)}，中位 {money(ps.get('median'), ccy)}，"
+                f"品牌 {d['brand_count']} 个，CR5 {cr_text}，新品占比 {d['new_product_ratio'] * 100:.1f}%")
+    if stage_key == "trend_analysis":
+        low = ""
+        if d.get("low_sample"):
+            low = (f"；低样本（仅 {d.get('nonzero_points')}/{d.get('point_count')} 个月度点非零），"
+                   "方向仅参考、不触发提前终止")
+        return f"{prefix}趋势{d['direction_label']}（{d['direction']}），前后半段均值变化 {d['growth']}%{low}"
+    if stage_key == "category_penetration":
+        return f"{prefix}返回 {len(d.get('tree', []))} 个根类目，共 {d.get('node_count', 0)} 个节点（深度 {d['depth']}）"
+    if stage_key == "competitor_analysis":
+        pr = d.get("price_range")
+        ccy = d.get("currency", "USD")
+        price_txt = f"价格区间 {money(pr[0], ccy)}–{money(pr[1], ccy)}" if pr else "无有效价格"
+        return f"{prefix}{d['competitor_count']} 个竞品，{price_txt}，平均评分 {d.get('avg_rating')}"
+    if stage_key == "review_analysis":
+        if not d.get("analyzed_review_count"):
+            return "无评论数据（空结构，Low 置信度）"
+        pain = "、".join(x["keyword"] for x in d.get("top_pain_points", [])[:3]) or "无"
+        s = d["sentiment_scores"]
+        return (f"{prefix}分析 {d['analyzed_review_count']} 条评论，均分 {d.get('avg_rating')}，"
+                f"正面 {s['positive']}% / 负面 {s['negative']}%，主要痛点：{pain}")
+    if stage_key == "keyword_research":
+        g = d["groups"]
+        return (f"{prefix}{len(d['keywords'])} 个关键词：核心 {len(g['core_words'])} / "
+                f"长尾 {len(g['long_tail_words'])} / 低竞争 {len(g['low_competition_words'])}")
+    if stage_key == "profit_calculation":
+        fx = d.get("fx") or {}
+        src = str(fx.get("source_currency") or "USD").upper()
+        extra = ""
+        if src != "USD" and fx.get("selling_price_usd") is not None:
+            extra = f"（售价由 {src} 中位 {fx.get('source_median')} 按 1 USD={FX_TO_USD.get(src):g} {src} 换算）"
+        elif src != "USD":
+            extra = f"（{src} 无静态汇率，未换算，售价回退默认值）"
+        return (f"{prefix}售价 ${d['selling_price']}，成本 ${d['cost_price']}，净利润 ${d['net_profit']}，"
+                f"利润率 {d['profit_margin']}%{extra}")
+    if stage_key == "supplier_sourcing":
+        if not d.get("suppliers"):
+            return f"{prefix}无匹配供应商"
+        pr = d["price_range"]
+        return f"{prefix}{d['count']} 家供应商，报价 {pr[0]}–{pr[1]} {d.get('currency', 'CNY')}，价格升序"
+    if stage_key == "overall_score":
+        return (f"综合 {d['overall_score']} 分，等级 {d['grade']}（{d['grade_label']}），"
+                f"建议动作 {d['recommendation']}")
+    return ""
+
+
+def _skipped_reason(terminate_reason: Optional[str]) -> str:
+    if terminate_reason == "trend_down":
+        return "提前终止：趋势下行，建议放弃（9.1.1）"
+    if terminate_reason == "profit_below_target":
+        return "提前终止：利润率低于目标利润率，建议调价或放弃（9.1.2）"
+    return "提前终止"
+
+
+def run_pipeline(
+    keyword: str,
+    marketplace: str = "US",
+    *,
+    tools: Optional[ResearchTools] = None,
+    llm: Optional[LLMClient] = None,
+    refresh: bool = False,
+    use_llm_report: bool = True,
+    progress: Optional[Callable[[dict[str, Any]], None]] = None,
+    target_margin: Optional[float] = None,
+) -> dict[str, Any]:
+    if not keyword or not keyword.strip():
+        raise ValueError("关键词不能为空")
+    keyword = keyword.strip()
+    marketplace = (marketplace or "US").upper()
+    if marketplace not in MARKETPLACES:
+        marketplace = "US"
+
+    tools = tools or ResearchTools()
+    target_margin = float(target_margin if target_margin is not None else tools.settings.target_profit_margin)
+
+    def emit(event: dict[str, Any]) -> None:
+        if progress is not None:
+            try:
+                progress(event)
+            except Exception:  # noqa: BLE001 - 回调异常不影响业务
+                pass
+
+    started_at = now_iso()
+    stages: list[dict[str, Any]] = [
+        {"index": i, "key": key, "label": label, "status": "pending", "summary": "",
+         "error": None, "duration_ms": 0, "result": None}
+        for i, (key, label) in enumerate(STAGE_DEFS)
+    ]
+    state: dict[str, Any] = {}
+    terminated = False
+    terminate_reason: Optional[str] = None
+    terminate_message = ""
+
+    def run_stage(i: int, fn: Callable[[], dict[str, Any]]) -> Optional[dict[str, Any]]:
+        stage = stages[i]
+        stage["status"] = "running"
+        emit({"type": "stage", "index": i, "key": stage["key"], "label": stage["label"], "status": "running"})
+        t0 = time.perf_counter()
+        try:
+            env = fn()
+            if not env.get("ok") and env.get("error"):
+                raise RuntimeError(env["error"])
+            stage["result"] = env
+            stage["status"] = "completed"
+            stage["summary"] = _summary(stage["key"], env)
+            state[stage["key"]] = env["data"]
+        except Exception as exc:  # noqa: BLE001 - 单阶段失败不中断整体
+            stage["status"] = "failed"
+            stage["error"] = f"{type(exc).__name__}: {exc}"
+            stage["summary"] = "失败：" + stage["error"]
+        stage["duration_ms"] = int(round((time.perf_counter() - t0) * 1000))
+        emit({"type": "stage", "index": i, "key": stage["key"], "label": stage["label"],
+              "status": stage["status"], "summary": stage["summary"], "is_demo": bool((stage["result"] or {}).get("is_demo"))})
+        return stage
+
+    def skip_remaining(from_index: int) -> None:
+        for j in range(from_index, len(stages)):
+            st = stages[j]
+            if st["status"] == "pending":
+                st["status"] = "skipped"
+                st["summary"] = _skipped_reason(terminate_reason)
+                emit({"type": "stage", "index": j, "key": st["key"], "label": st["label"],
+                      "status": "skipped", "summary": st["summary"]})
+
+    # 1) 市场概览
+    run_stage(0, lambda: tools.market_overview(keyword, marketplace, refresh=refresh))
+
+    # 2) 趋势分析 + 趋势下行终止（低样本不终止：稀疏序列的方向不稳定）
+    st = run_stage(1, lambda: tools.trend_analysis(keyword, marketplace, refresh=refresh))
+    if st and st["status"] == "completed":
+        tr_data = st["result"]["data"]
+        if tr_data.get("direction") == "down" and not tr_data.get("low_sample"):
+            terminated = True
+            terminate_reason = "trend_down"
+            terminate_message = "趋势下行（down）：建议放弃该品类并提前终止后续调研（9.1.1）。"
+            skip_remaining(2)
+
+    # 3) 类目穿透
+    if not terminated:
+        run_stage(2, lambda: tools.category_penetration(node="", depth=2, refresh=refresh))
+
+    # 4) 竞品分析（并提取 ASIN 供评论阶段复用）
+    if not terminated:
+        st = run_stage(3, lambda: tools.competitor_analysis(keyword, marketplace, top_n=10, refresh=refresh))
+        if st and st["status"] == "completed":
+            state["asins"] = list(st["result"]["data"].get("asins", [])[:5])
+
+    # 5) 评论分析（复用竞品 ASIN）
+    if not terminated:
+        def _review() -> dict[str, Any]:
+            asins = state.get("asins") or []
+            if not asins:
+                raise RuntimeError("竞品阶段未产生 ASIN，无法分析评论")
+            return tools.review_analysis(asins, marketplace, refresh=refresh)
+        run_stage(4, _review)
+
+    # 6) 关键词研究
+    if not terminated:
+        run_stage(5, lambda: tools.keyword_research(keyword, marketplace, refresh=refresh))
+
+    # 7) 利润测算 + 利润不达标终止
+    if not terminated:
+        def _profit() -> dict[str, Any]:
+            # state 的键是阶段名 competitor_analysis（此前误写 state["competitors"]，永远是空 → 一直用默认售价 39.99）
+            comp_data = state.get("competitor_analysis") or {}
+            comps = comp_data.get("competitors") or []
+            comp_ccy = str(comp_data.get("currency") or "USD").upper()
+            # 只取与竞品主导币种一致的价格（混合币种不混算）；费率表是 USD 口径，
+            # 非 USD 站点按静态近似汇率换算后再代入，不把站点币种数字当 USD 用。
+            prices = [float(c["price"]) for c in comps
+                      if c.get("price") is not None and str(c.get("currency") or "USD").upper() == comp_ccy]
+            local_median = round(statistics.median(prices), 2) if prices else None
+            selling_usd = to_usd(local_median, comp_ccy) if local_median is not None else None
+            fx_note = ""
+            if selling_usd is None:
+                selling_price = DEFAULT_PROFIT_INPUTS["default_selling_price"]
+                if local_median is not None:
+                    fx_note = (f"竞品中位价 {money(local_median, comp_ccy)} 的币种 {comp_ccy} 不在静态汇率表里，"
+                               f"未换算，售价回退默认 ${selling_price}（USD 口径）。")
+            else:
+                selling_price = selling_usd
+                if comp_ccy != "USD":
+                    fx_note = (f"竞品中位价 {money(local_median, comp_ccy)} 按 1 USD = {FX_TO_USD[comp_ccy]:g} {comp_ccy} "
+                               f"换算为 ${selling_usd} 后代入利润测算（{FX_TO_USD_NOTE}）。")
+            env = tools.profit_calculation(
+                selling_price=selling_price,
+                cost_price=tools.default_cost_usd(keyword),
+                weight_lb=DEFAULT_PROFIT_INPUTS["weight_lb"],
+                dims_in=DEFAULT_PROFIT_INPUTS["dims_in"],
+                category=keyword,
+                marketplace=marketplace,
+                refresh=refresh,
+            )
+            env["data"]["fx"] = {
+                "source_currency": comp_ccy,
+                "source_median": local_median,
+                "rate": FX_TO_USD.get(comp_ccy),
+                "selling_price_usd": selling_usd,
+                "note": fx_note,
+            }
+            if fx_note:
+                env["note"] = ((env.get("note") or "") + " " + fx_note).strip()
+            return env
+        st = run_stage(6, _profit)
+        if st and st["status"] == "completed":
+            margin = float(st["result"]["data"]["profit_margin"])
+            if margin < target_margin:
+                terminated = True
+                terminate_reason = "profit_below_target"
+                terminate_message = (
+                    f"利润率 {margin}% 低于目标利润率 {target_margin}%：建议调整定价或放弃并提前终止后续调研（9.1.2）。"
+                )
+                skip_remaining(7)
+
+    # 8) 供应商寻源
+    if not terminated:
+        run_stage(7, lambda: tools.supplier_sourcing(keyword, platform="1688", refresh=refresh))
+
+    # 9) 综合评分
+    if not terminated:
+        def _score() -> dict[str, Any]:
+            ds = derive_dimension_scores(
+                overview=state.get("market_overview"),
+                trend=state.get("trend_analysis"),
+                competitors=state.get("competitor_analysis"),
+                profit=state.get("profit_calculation"),
+                suppliers=state.get("supplier_sourcing"),
+                target_margin=target_margin,
+            )
+            env = tools.overall_score(
+                keyword=keyword,
+                need_score=ds["demand"]["score"],
+                trend_score=ds["trend"]["score"],
+                competition_score=ds["competition"]["score"],
+                profit_score=ds["profit"]["score"],
+                supply_score=ds["supply"]["score"],
+                refresh=refresh,
+            )
+            env["data"]["dimension_evidence"] = {dim: {"evidence": v["evidence"], "missing": v["missing"]}
+                                                 for dim, v in ds.items()}
+            missing = [k for k, v in ds.items() if v["missing"]]
+            if missing:
+                env["note"] += f" 以下维度缺少数据，按中性 {50} 分计入：{missing}。"
+            return env
+        run_stage(8, _score)
+
+    # 汇总上下文 → 生成报告
+    ctx: dict[str, Any] = {
+        "keyword": keyword,
+        "marketplace": marketplace,
+        "stages": stages,
+        "terminated": terminated,
+        "terminate_reason": terminate_reason,
+        "terminate_message": terminate_message,
+        "target_profit_margin": target_margin,
+        "started_at": started_at,
+    }
+    emit({"type": "report", "status": "running"})
+    report = report_mod.generate_report(ctx, llm=llm if use_llm_report else None)
+    emit({"type": "report", "status": "completed", "generated_by": report["generated_by"]})
+
+    return {
+        "run_type": "pipeline",
+        "keyword": keyword,
+        "marketplace": marketplace,
+        "started_at": started_at,
+        "finished_at": now_iso(),
+        "target_profit_margin": target_margin,
+        "stages": stages,
+        "terminated": terminated,
+        "terminate_reason": terminate_reason,
+        "terminate_message": terminate_message,
+        "score": state.get("overall_score"),
+        "report": report["markdown"],
+        "report_meta": {
+            "generated_by": report["generated_by"],
+            "fallback_reason": report["fallback_reason"],
+            "generated_at": report["generated_at"],
+        },
+    }
+
+
+def pipeline_stage_map(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {s["key"]: s for s in result.get("stages", [])}

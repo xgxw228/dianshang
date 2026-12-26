@@ -1,0 +1,105 @@
+{
+  "meta": {
+    "dataset_name": "广告与经营金样（课堂基准 + 边界用例）",
+    "store_id": "US-01",
+    "observation_cutoff": "2026-12-15",
+    "note": "内置数据按规格书 8.4 / 9.4 课堂数字与边界场景构造；金额为分币整数（spend_cents / attributed_sales_cents）。",
+    "classrooms": {
+      "funnel": {"impressions": 10000, "clicks": 200, "attributed_orders": 20, "spend_cents": 10000, "attributed_sales_cents": 80000},
+      "weighted_rows": [
+        {"label": "行 A", "spend_cents": 10000, "attributed_sales_cents": 80000},
+        {"label": "行 B", "spend_cents": 2500, "attributed_sales_cents": 5000}
+      ]
+    }
+  },
+  "facts": [
+    {
+      "fact_id": "F-ADS-001", "business_date": "2026-12-01", "campaign_id": "C-ADS-TEE-KW",
+      "store_id": "US-01", "sku": "TEE-BK-M", "keyword_text": "kw-tee-mens-cotton",
+      "match_type": "exact", "search_term": "men cotton tshirt", "placement": "search-top",
+      "currency": "USD", "attribution_window_days": 7,
+      "impressions": 10000, "clicks": 200, "attributed_orders": 20,
+      "spend_cents": 10000, "attributed_sales_cents": 80000, "observation_cutoff": "2026-12-10"
+    },
+    {
+      "fact_id": "F-ADS-002", "business_date": "2026-12-02", "campaign_id": "C-ADS-TEE-KW",
+      "store_id": "US-01", "sku": "TEE-BK-M", "keyword_text": "kw-tee-blank",
+      "match_type": "phrase", "search_term": "blank tee shirt", "placement": "product-page",
+      "currency": "USD", "attribution_window_days": 7,
+      "impressions": 2000, "clicks": 50, "attributed_orders": 4,
+      "spend_cents": 2500, "attributed_sales_cents": 5000, "observation_cutoff": "2026-12-10"
+    },
+    {
+      "fact_id": "F-ADS-003", "business_date": "2026-12-01", "campaign_id": "C-ADS-TEE-KW",
+      "store_id": "US-01", "sku": "TEE-BK-M", "keyword_text": "kw-tee-mens-cotton",
+      "match_type": "exact", "search_term": "men cotton tshirt", "placement": "search-top",
+      "currency": "USD", "attribution_window_days": 14,
+      "impressions": 3000, "clicks": 60, "attributed_orders": 6,
+      "spend_cents": 3000, "attributed_sales_cents": 12000, "observation_cutoff": "2026-12-10"
+    },
+    {
+      "fact_id": "F-ADS-004", "business_date": "2026-12-01", "campaign_id": "C-ADS-TEE-KW",
+      "store_id": "US-01", "sku": "TEE-BK-M", "keyword_text": "kw-tee-mens-cotton",
+      "match_type": "exact", "search_term": "men cotton tshirt", "placement": "search-top",
+      "currency": "CNY", "attribution_window_days": 7,
+      "impressions": 2500, "clicks": 40, "attributed_orders": 4,
+      "spend_cents": 7000, "attributed_sales_cents": 56000, "observation_cutoff": "2026-12-10"
+    },
+    {
+      "fact_id": "F-ADS-005", "business_date": "2026-12-02", "campaign_id": "C-ADS-TEE-KW",
+      "store_id": "US-01", "sku": "TEE-BK-M", "keyword_text": "kw-tee-blank",
+      "match_type": "phrase", "search_term": "blank tee shirt", "placement": "product-page",
+      "currency": "USD", "attribution_window_days": null,
+      "impressions": 800, "clicks": 10, "attributed_orders": 1,
+      "spend_cents": 1000, "attributed_sales_cents": 4000, "observation_cutoff": "2026-12-10"
+    },
+    {
+      "fact_id": "F-ADS-006", "business_date": "2026-12-03", "campaign_id": "C-ADS-HOOD-AUTO",
+      "store_id": "US-01", "sku": "HOOD-BK-M", "keyword_text": null,
+      "match_type": "auto", "search_term": null, "placement": "product-page",
+      "currency": "", "attribution_window_days": 7,
+      "impressions": 1200, "clicks": 15, "attributed_orders": 1,
+      "spend_cents": 1500, "attributed_sales_cents": 3000, "observation_cutoff": "2026-12-10"
+    },
+    {
+      "fact_id": "F-ADS-007", "business_date": "2026-12-03", "campaign_id": "C-ADS-HOOD-AUTO",
+      "store_id": "US-01", "sku": "HOOD-BK-M", "keyword_text": null,
+      "match_type": "auto", "search_term": null, "placement": "product-page",
+      "currency": "USD", "attribution_window_days": 7,
+      "impressions": 5000, "clicks": 80, "attributed_orders": 6,
+      "spend_cents": 4000, "attributed_sales_cents": 24000, "observation_cutoff": "2026-12-15"
+    },
+    {
+      "fact_id": "F-ADS-008", "business_date": "2026-12-05", "campaign_id": "C-ADS-TEE-ZERO",
+      "store_id": "US-01", "sku": "TEE-BK-M", "keyword_text": "kw-tee-clearance",
+      "match_type": "broad", "search_term": "cheap tee", "placement": "search-rest-of-search",
+      "currency": "USD", "attribution_window_days": 7,
+      "impressions": 8000, "clicks": 0, "attributed_orders": 0,
+      "spend_cents": 0, "attributed_sales_cents": 0, "observation_cutoff": "2026-12-15"
+    },
+    {
+      "fact_id": "F-ADS-009", "business_date": "2026-12-06", "campaign_id": "C-ADS-TEE-CVR",
+      "store_id": "US-01", "sku": "TEE-BK-M", "keyword_text": "kw-tee-organic",
+      "match_type": "phrase", "search_term": "organic cotton tee", "placement": "search-top",
+      "currency": "USD", "attribution_window_days": 7,
+      "impressions": 4000, "clicks": 40, "attributed_orders": 0,
+      "spend_cents": 3000, "attributed_sales_cents": 0, "observation_cutoff": "2026-12-15"
+    },
+    {
+      "fact_id": "F-ADS-010", "business_date": "2026-12-06", "campaign_id": "C-ADS-TEE-CVR",
+      "store_id": "US-01", "sku": "TEE-BK-M", "keyword_text": "kw-tee-organic",
+      "match_type": "phrase", "search_term": "free tshirt", "placement": "search-top",
+      "currency": "USD", "attribution_window_days": 7,
+      "impressions": 300, "clicks": 3, "attributed_orders": 0,
+      "spend_cents": 150, "attributed_sales_cents": 0, "observation_cutoff": "2026-12-15"
+    },
+    {
+      "fact_id": "F-ADS-011", "business_date": "2026-11-28", "campaign_id": "C-ADS-TEE-KW",
+      "store_id": "US-02", "sku": "TEE-BK-M", "keyword_text": "kw-tee-mens-cotton",
+      "match_type": "exact", "search_term": "men cotton tshirt", "placement": "search-top",
+      "currency": "USD", "attribution_window_days": 7,
+      "impressions": 1000, "clicks": 25, "attributed_orders": 2,
+      "spend_cents": 1200, "attributed_sales_cents": 6000, "observation_cutoff": "2026-12-10"
+    }
+  ]
+}
