@@ -1,15 +1,19 @@
-"""跨境电商 Agent 平台 —— Streamlit Web 入口（模块一 选品调研 + 模块二 供应链计划）。
+"""跨境电商 Agent 平台 —— Streamlit Web 入口（选品调研 / 供应链计划 / 利润对账 / 广告经营）。
 
 运行：
     streamlit run app.py
 说明：
+- 左侧功能栏按模块分组导航（选品调研 / 供应链计划 / 利润对账 / 广告经营），子页面直接进入；
+  侧栏底部可一键清空本地缓存（内存 + 结果缓存 + 品牌缓存）。
 - 模块一：输入自然语言或关键词 → 意图识别 → 9 步调研 Pipeline / 单工具 / 通用问答；
   真实抓取优先，失败自动用演示数据兜底并明确标记「演示数据 / 低置信度」；结果缓存 6 小时。
-- 模块二：金样演示数据 + 6 个 Tab（补货计算 / 供应商选择 / 采购单与审批 / ERP 与到货 /
-  端到端与检查点恢复 / 审计账本），支持接收模块一「送入供应链计划」的字段（缺失字段手填）。
+- 模块二：金样演示数据（或 ERP 只读快照）+ 6 个子页面（补货计算 / 供应商选择 / 采购单与审批 /
+  ERP 与到货 / 端到端与恢复 / 审计账本），支持接收模块一「送入供应链计划」的字段（缺失字段手填）。
+- 模块三利润对账、模块四广告经营：各自的数据源面板 + 子页面导航，复用模块二控制面 / 账本 / RBAC。
 """
 from __future__ import annotations
 
+import html
 import json
 from datetime import date
 from typing import Any
@@ -63,6 +67,282 @@ st.set_page_config(page_title="跨境电商 Agent 平台", page_icon="🛒", lay
 
 STATUS_ICONS = {"completed": "✅", "failed": "⚠️", "skipped": "⏭️", "pending": "⬜", "running": "⏳"}
 DIRECTION_CN = {"up": "上升", "stable": "稳定", "down": "下行"}
+
+# =====================================================================
+# 视觉样式 + 左侧功能导航
+# =====================================================================
+
+APP_CSS = """
+<style>
+:root {
+  --ink: #0F172A;
+  --muted: #64748B;
+  --line: #E5EAF3;
+  --brand: #2563EB;
+  --brand-soft: #EFF6FF;
+  --page: #F3F6FB;
+}
+
+html, body, .stApp, [data-testid="stAppViewContainer"] {
+  font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  color: var(--ink);
+}
+[data-testid="stAppViewContainer"] { background: var(--page); }
+[data-testid="stMainBlockContainer"] { max-width: 1360px; padding: 1.35rem 2.2rem 3.2rem; }
+#MainMenu, footer { visibility: hidden; }
+[data-testid="stDecoration"], [data-testid="stStatusWidget"], [data-testid="stToolbarActions"],
+[data-testid="stAppDeployButton"], [data-testid="stMainMenu"] { display: none !important; }
+header[data-testid="stHeader"] { background: transparent; height: 0; pointer-events: none; }
+[data-testid="stToolbar"] { pointer-events: none; }
+[data-testid="stToolbar"] button { pointer-events: auto; }
+[data-testid="stExpandSidebarButton"] {
+  border-radius: 10px; background: #FFFFFF; border: 1px solid var(--line);
+  box-shadow: 0 6px 16px -10px rgba(15, 23, 42, .35);
+}
+[data-testid="stExpandSidebarButton"]:hover { border-color: #BBD6FC; background: #F8FBFF; }
+
+/* ---------- 侧栏 ---------- */
+[data-testid="stSidebar"] {
+  background: #FFFFFF;
+  border-right: 1px solid var(--line);
+  box-shadow: 6px 0 30px rgba(15, 23, 42, .035);
+}
+[data-testid="stSidebarHeader"] { padding: 0.7rem 1rem 0.1rem; height: auto; }
+[data-testid="stSidebarContent"] { padding: 0.1rem 0.85rem 1.1rem; }
+
+.side-brand { display: flex; align-items: center; gap: 11px; padding: 4px 6px 14px; }
+.brand-logo {
+  width: 40px; height: 40px; flex: 0 0 40px; border-radius: 12px;
+  display: flex; align-items: center; justify-content: center; font-size: 19px;
+  background: linear-gradient(135deg, #2563EB 0%, #0EA5E9 100%);
+  box-shadow: 0 8px 18px -8px rgba(37, 99, 235, .65);
+}
+.brand-name { font-size: 15.5px; font-weight: 750; line-height: 1.25; letter-spacing: -.01em; color: var(--ink); white-space: nowrap; }
+.brand-sub { margin-top: 2px; font-size: 10.5px; color: #94A3B8; letter-spacing: .02em; white-space: nowrap; }
+
+.st-key-nav { gap: 1px !important; }
+.st-key-nav [data-testid="stElementContainer"] { margin: 0 !important; }
+.st-key-nav > [data-testid="stElementContainer"]:has(.nav-section) { height: 38px; flex: 0 0 38px; }
+.st-key-nav .stButton { margin: 0 !important; }
+.nav-section {
+  display: flex; align-items: center; gap: 7px;
+  padding: 14px 10px 4px; font-size: 11px; font-weight: 700;
+  letter-spacing: .12em; color: #94A3B8;
+}
+.nav-section::before { content: ""; width: 3px; height: 10px; border-radius: 2px; background: #CBD5E1; }
+
+[data-testid="stSidebar"] .st-key-nav button {
+  width: 100%; justify-content: flex-start; text-align: left;
+  padding: 7px 11px; min-height: 36px; border-radius: 10px;
+  border: 1px solid transparent; background: transparent; color: #475569;
+  box-shadow: none;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+[data-testid="stSidebar"] .st-key-nav button > div { justify-content: flex-start; }
+[data-testid="stSidebar"] .st-key-nav button p { font-size: 14px; font-weight: 520; line-height: 1.35; }
+[data-testid="stSidebar"] .st-key-nav button:hover { background: #F1F5F9; color: #0F172A; border-color: #E2E8F0; }
+[data-testid="stSidebar"] .st-key-nav button[data-testid="stBaseButton-primary"] {
+  background: var(--brand-soft); color: #1D4ED8; border-color: #CDE0FD;
+  box-shadow: inset 3px 0 0 var(--brand);
+}
+[data-testid="stSidebar"] .st-key-nav button[data-testid="stBaseButton-primary"]:hover {
+  background: #E2EEFF; color: #1D4ED8; border-color: #BBD6FC;
+}
+[data-testid="stSidebar"] .st-key-nav button[data-testid="stBaseButton-primary"] p { font-weight: 650; color: #1D4ED8; }
+
+.side-cache-label { margin-top: 14px; padding: 12px 8px 2px; border-top: 1px dashed #E2E8F0; font-size: 11px; font-weight: 700; letter-spacing: .1em; color: #94A3B8; }
+[data-testid="stSidebar"] .stButton button[data-testid="stBaseButton-secondary"] {
+  width: 100%; border-radius: 10px; font-size: 13px; font-weight: 550;
+  color: #334155; border-color: #DCE3EE; background: #FFFFFF;
+}
+[data-testid="stSidebar"] .stButton button[data-testid="stBaseButton-secondary"]:hover {
+  border-color: #BBD6FC; color: #1D4ED8; background: #F8FBFF;
+}
+
+/* ---------- 页面 Hero ---------- */
+.hero {
+  position: relative; overflow: hidden; display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 18px; margin-bottom: 18px; padding: 20px 24px;
+  background: #FFFFFF; border: 1px solid var(--line); border-radius: 18px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 16px 36px -26px rgba(37, 99, 235, .35);
+}
+.hero::after {
+  content: ""; position: absolute; right: -50px; top: -80px; width: 240px; height: 240px; border-radius: 50%;
+  background: radial-gradient(circle at center, rgba(37, 99, 235, .16), rgba(14, 165, 233, .04) 55%, transparent 70%);
+  pointer-events: none;
+}
+.hero-main { position: relative; z-index: 1; min-width: 0; }
+.hero-eyebrow {
+  display: inline-flex; align-items: center; gap: 6px; margin-bottom: 9px; padding: 3px 10px;
+  border-radius: 999px; background: var(--brand-soft); border: 1px solid #DBEAFE;
+  color: #1D4ED8; font-size: 10.5px; font-weight: 700; letter-spacing: .09em;
+}
+.hero-title { margin: 0 0 7px; font-size: 26px; line-height: 1.25; font-weight: 750; letter-spacing: -.02em; color: var(--ink); }
+.hero-sub { margin: 0; max-width: 860px; font-size: 13.5px; line-height: 1.68; color: var(--muted); }
+.hero-page {
+  position: relative; z-index: 1; flex-shrink: 0; margin-top: 4px; padding: 6px 13px;
+  border-radius: 999px; background: #F8FAFC; border: 1px solid var(--line);
+  color: #334155; font-size: 12.5px; font-weight: 600; white-space: nowrap;
+}
+
+/* ---------- 指标卡 ---------- */
+[data-testid="stMetric"] {
+  background: #FFFFFF; border: 1px solid var(--line); border-radius: 14px;
+  padding: 13px 16px 12px; min-height: 86px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+}
+[data-testid="stMetricLabel"] p { font-size: 12.5px !important; font-weight: 600; color: #64748B; }
+[data-testid="stMetricValue"] { color: var(--ink); font-size: 22px; font-weight: 720; letter-spacing: -.02em; }
+[data-testid="stMetricDelta"] { font-size: 12px; }
+
+/* ---------- 表单 / 输入 ---------- */
+[data-testid="stForm"] {
+  background: #FFFFFF; border: 1px solid var(--line); border-radius: 16px;
+  padding: 18px 18px 14px; box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+}
+.st-key-m2_ctx, .st-key-m3_ctx, .st-key-m4_ctx {
+  background: #FFFFFF; border: 1px solid var(--line); border-radius: 16px;
+  padding: 15px 18px 11px; box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+  gap: 0.55rem !important;
+}
+.st-key-m2_ctx [data-testid="stForm"], .st-key-m3_ctx [data-testid="stForm"], .st-key-m4_ctx [data-testid="stForm"] {
+  box-shadow: none; border-color: #EEF2F8;
+}
+[data-testid="stTextInput"] input, [data-testid="stNumberInput"] input, [data-testid="stTextArea"] textarea { border-radius: 10px !important; }
+[data-baseweb="input"], [data-baseweb="base-input"] { border-radius: 10px !important; }
+[data-baseweb="select"] > div { border-radius: 10px !important; }
+
+/* ---------- 按钮 ---------- */
+[data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"] {
+  border-radius: 10px; font-weight: 600;
+  box-shadow: 0 10px 20px -12px rgba(37, 99, 235, .65);
+}
+[data-testid="stBaseButton-secondary"], [data-testid="stBaseButton-secondaryFormSubmit"],
+[data-testid="stDownloadButton"] button { border-radius: 10px; font-weight: 550; }
+
+/* ---------- 页内页签（模块一结果视图） ---------- */
+[data-testid="stTabs"] [role="tablist"] {
+  gap: 4px; padding: 4px; width: fit-content; max-width: 100%; overflow-x: auto;
+  background: #E9EEF7; border-radius: 12px; border-bottom: none !important;
+  display: flex; align-items: center;
+}
+[data-testid="stTabs"] [data-testid="stTab"] {
+  height: 34px; padding: 0 14px; border-radius: 9px; background: transparent;
+  color: #64748B; font-size: 13.5px; cursor: pointer; display: flex; align-items: center;
+  border: none; position: relative; transition: background .15s ease, color .15s ease;
+}
+[data-testid="stTabs"] [data-testid="stTab"] p { font-size: 13.5px !important; font-weight: 550; color: inherit; }
+[data-testid="stTabs"] [data-testid="stTab"]:hover { background: rgba(255, 255, 255, .6); color: #334155; }
+[data-testid="stTabs"] [data-testid="stTab"][data-selected="true"] {
+  background: #FFFFFF; color: #1D4ED8; box-shadow: 0 1px 3px rgba(15, 23, 42, .10);
+}
+[data-testid="stTabs"] [data-testid="stTab"][data-selected="true"] p { font-weight: 650; color: #1D4ED8; }
+[data-testid="stTabs"] .react-aria-SelectionIndicator { display: none !important; }
+
+/* ---------- 内容块 ---------- */
+[data-testid="stExpander"] { background: #FFFFFF; border: 1px solid var(--line) !important; border-radius: 12px; overflow: hidden; }
+[data-testid="stExpander"] summary p { font-weight: 600; color: #334155; font-size: 13.5px; }
+[data-testid="stAlert"] { border-radius: 12px; padding: 0.75rem 0.95rem; }
+[data-testid="stDataFrame"] { background: #FFFFFF; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+[data-testid="stPlotlyChart"] {
+  background: #FFFFFF; border: 1px solid var(--line); border-radius: 14px; padding: 10px 10px 4px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+}
+[data-testid="stCodeBlock"] pre { border-radius: 12px; }
+hr { border-color: var(--line) !important; margin: 1rem 0 !important; }
+
+[data-testid="stHeading"], [data-testid="stHeadingWithActionElements"] { margin: 1.15rem 0 0.35rem !important; padding: 0 !important; }
+[data-testid="stHeading"] h3, [data-testid="stHeadingWithActionElements"] h3 {
+  margin: 0 !important; padding: 0 !important; font-size: 17px !important; font-weight: 700 !important;
+  line-height: 1.4 !important; color: var(--ink) !important; letter-spacing: -.01em;
+}
+.stMarkdown h5 { margin: 1rem 0 0.45rem !important; font-size: 13.5px !important; font-weight: 650 !important; color: #334155 !important; }
+[data-testid="stSelectbox"] { max-width: 560px; }
+[data-testid="stCaptionContainer"] p, [data-testid="stCaptionContainer"] { color: #7C8BA1; }
+</style>
+"""
+
+NAV_SECTIONS: list[tuple[str, list[tuple[str, str, str]]]] = [
+    ("选品调研", [
+        ("m1_research", "🧭", "调研工作台"),
+    ]),
+    ("供应链计划", [
+        ("m2_replenish", "📦", "补货计算"),
+        ("m2_supplier", "🏭", "供应商选择"),
+        ("m2_purchase", "🧾", "采购单与审批"),
+        ("m2_erp", "🚚", "ERP 与到货"),
+        ("m2_e2e", "🧩", "端到端与恢复"),
+        ("m2_ledger", "📚", "审计账本"),
+    ]),
+    ("利润对账", [
+        ("m3_caliber", "📊", "口径与利润桥"),
+        ("m3_sensitivity", "🎚️", "敏感性与穿透"),
+        ("m3_reconcile", "⚖️", "结算对账差异"),
+        ("m3_refund", "↩️", "退款成本回转"),
+    ]),
+    ("广告经营", [
+        ("m4_metrics", "📈", "指标与加权合计"),
+        ("m4_dimension", "🔎", "维度读取与诊断"),
+        ("m4_drill", "🧯", "异常下钻"),
+        ("m4_experiment", "🧪", "实验单与审批"),
+        ("m4_boundary", "🚫", "拒绝与边界"),
+    ]),
+]
+NAV_LABELS = {key: label for _, items in NAV_SECTIONS for key, _, label in items}
+DEFAULT_PAGE = "m1_research"
+
+
+def _inject_styles() -> None:
+    st.markdown(APP_CSS, unsafe_allow_html=True)
+
+
+def _module_hero(tag: str, title: str, subtitle: str, page_label: str) -> None:
+    st.markdown(
+        '<div class="hero"><div class="hero-main">'
+        f'<div class="hero-eyebrow">{html.escape(tag)}</div>'
+        f'<div class="hero-title">{html.escape(title)}</div>'
+        f'<div class="hero-sub">{html.escape(subtitle)}</div>'
+        '</div>'
+        f'<div class="hero-page">{html.escape(page_label)}</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _clear_local_caches() -> None:
+    """清内存缓存 + 磁盘结果缓存 + 品牌缓存（只影响本地缓存，不动项目文件）。"""
+    old_cache = st.session_state.get("m1_cache")
+    memory_cleared = old_cache.clear() if old_cache is not None else 0
+    st.session_state["m1_cache"] = TTLCache(get_settings().cache_ttl_hours)
+    cleared = ResearchTools(online=False).clear_caches()
+    st.success(f"已清空：内存 {memory_cleared} 条 / 结果缓存 {cleared['result_cache']} 条 / 品牌缓存 {cleared['brand_cache']} 条")
+
+
+def _render_sidebar() -> None:
+    st.session_state.setdefault("nav_page", DEFAULT_PAGE)
+    current = st.session_state["nav_page"]
+    with st.sidebar:
+        st.markdown(
+            '<div class="side-brand">'
+            '<div class="brand-logo">🛒</div>'
+            '<div><div class="brand-name">跨境电商 Agent 平台</div>'
+            '<div class="brand-sub">Cross-border E-commerce Copilot</div></div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        with st.container(key="nav"):
+            for section, items in NAV_SECTIONS:
+                st.markdown(f'<div class="nav-section">{section}</div>', unsafe_allow_html=True)
+                for page_key, icon, label in items:
+                    if st.button(f"{icon}  {label}", key=f"nav_{page_key}",
+                                 type="primary" if page_key == current else "tertiary",
+                                 width="stretch"):
+                        st.session_state["nav_page"] = page_key
+                        st.rerun()
+        st.markdown('<div class="side-cache-label">本地缓存</div>', unsafe_allow_html=True)
+        if st.button("清空本地缓存", key="m1_clear_cache",
+                     help="清空内存缓存、磁盘结果缓存（6 小时 TTL）与品牌缓存（30 天 TTL）；下次点「开始调研」会重新真实抓取"):
+            _clear_local_caches()
 
 
 # =====================================================================
@@ -302,8 +582,9 @@ def _render_pipeline(result: dict[str, Any]) -> None:
     if sp_env and sp and sp.get("suppliers"):
         if st.button("📦 送入供应链计划（只带能对应上的字段）", type="primary"):
             st.session_state["m1_handoff"] = build_handoff_from_result(result)
-            st.success("已把供应商（名称 / 报价 / MOQ / 质量参考）与成本参考送到「模块二 · 供应链计划」页签。"
-                       "交期、合规、箱规、安全天数、库存、销量、预算、观察日、SKU 等字段模块一没有，请在模块二页签顶部表单手填（缺任一必填项会遇阻即停）。")
+            st.success("已把供应商（名称 / 报价 / MOQ / 质量参考）与成本参考送到「供应链计划」模块。"
+                       "请从左侧菜单进入「供应链计划」并补齐交期、合规、箱规、安全天数、库存、销量、预算、观察日、SKU 等字段"
+                       "（模块一没有这些字段，缺任一必填项会遇阻即停）。")
 
 
 # ---------- 单工具结果渲染 ----------
@@ -424,20 +705,13 @@ def _render_tool(intent: str, env: dict[str, Any]) -> None:
 
 def render_module1() -> None:
     _init_m1_state()
-    st.header("🔍 模块一 · 选品调研 Agent")
-    # 侧栏缓存管理：清内存 + 磁盘结果缓存 + 品牌缓存（只影响本地缓存，不动项目文件）
-    with st.sidebar:
-        st.divider()
-        st.caption("模块一 · 本地缓存")
-        if st.button("清空本地缓存", key="m1_clear_cache",
-                     help="清空内存缓存、磁盘结果缓存（6 小时 TTL）与品牌缓存（30 天 TTL）；下次点「开始调研」会重新真实抓取"):
-            old_cache = st.session_state.get("m1_cache")
-            memory_cleared = old_cache.clear() if old_cache is not None else 0
-            st.session_state["m1_cache"] = TTLCache(get_settings().cache_ttl_hours)
-            cleared = ResearchTools(online=False).clear_caches()
-            st.success(f"已清空：内存 {memory_cleared} 条 / 结果缓存 {cleared['result_cache']} 条 / 品牌缓存 {cleared['brand_cache']} 条")
-    st.caption("固定 9 步：市场概览 → 趋势分析 → 类目穿透 → 竞品分析 → 评论分析 → 关键词研究 → 利润测算 → 供应商寻源 → 综合评分。"
-               "先尝试真实抓取（Amazon / Google Trends / 1688 / 搜索建议），失败自动用演示数据兜底并标记「演示数据 / 低置信度」。")
+    _module_hero(
+        "MODULE 01 · RESEARCH",
+        "选品调研 Agent",
+        "固定 9 步：市场概览 → 趋势分析 → 类目穿透 → 竞品分析 → 评论分析 → 关键词研究 → 利润测算 → 供应商寻源 → 综合评分。"
+        "先尝试真实抓取（Amazon / Google Trends / 1688 / 搜索建议），失败自动用演示数据兜底并标记「演示数据 / 低置信度」。",
+        NAV_LABELS.get("m1_research", "调研工作台"),
+    )
 
     with st.form("m1_form"):
         c1, c2, c3, c4 = st.columns([3.4, 1.1, 1.0, 1.0])
@@ -704,7 +978,7 @@ def _render_handoff() -> None:
     handoff = st.session_state.get("m1_handoff")
     if not handoff:
         return
-    st.markdown("### 🔗 模块一 → 模块二 衔接：补齐缺失字段")
+    st.markdown("### 🔗 模块一 → 供应链计划 衔接：补齐缺失字段")
     st.info("模块一只带入能对应上的字段（供应商名称、报价 CNY、MOQ、质量参考）；模块一没有的字段标 * 必填，需手动填写。"
             "缺任一必填项按 9.2.3 遇阻即停，不自动补默认值。")
     suppliers = handoff.get("suppliers", [])
@@ -850,11 +1124,19 @@ def _render_m2_tab1(store, sku_key: str, role: str) -> None:
         st.dataframe(pd.DataFrame(calc["in_transit_detail"]), width="stretch", hide_index=True)
 
 
+def _m2_recommendation(store, sku_key: str) -> dict[str, Any]:
+    """只做供应商合规过滤 + 加权评分 + 推荐，不渲染界面（供「采购单与审批」页面复用）。"""
+    ranking = rank_suppliers(store.suppliers.get(sku_key, []))
+    rec = build_recommendation(ranking["ranked"], ranking["excluded"])
+    return {"ranking": ranking, "recommendation": rec}
+
+
 def _render_m2_tab2(store, sku_key: str) -> dict[str, Any]:
     st.markdown("##### FR-024 ~ FR-026 供应商合规过滤 + 加权评分 + 推荐理由")
     st.caption("合规硬过滤：compliance ≠ ok 直接剔除；权重：价格 40% / 交期 30% / 质量 20% / MOQ 10%。")
-    ranking = rank_suppliers(store.suppliers.get(sku_key, []))
-    rec = build_recommendation(ranking["ranked"], ranking["excluded"])
+    bundle = _m2_recommendation(store, sku_key)
+    ranking = bundle["ranking"]
+    rec = bundle["recommendation"]
     if rec["supplier"]:
         st.success("推荐：" + rec["reason"])
     else:
@@ -882,7 +1164,7 @@ def _render_m2_tab3(store, sku_key: str, role: str, rec: dict[str, Any]) -> None
     calc = (rep or {}).get("calculation") or {}
     best = rec.get("recommendation", {}).get("supplier")
     if not rep or not calc or calc.get("suggested_qty", 0) <= 0:
-        st.info("请先在「① 补货计算」得到有效的建议补货量。")
+        st.info("请先在左侧「补货计算」得到有效的建议补货量。")
     elif not best:
         st.info("当前无合规供应商可推荐，无法创建采购单。")
     else:
@@ -947,7 +1229,7 @@ def _render_m2_tab3(store, sku_key: str, role: str, rec: dict[str, Any]) -> None
             except IllegalTransition as exc:
                 st.error(f"驳回失败：{exc}")
     elif req.state == "APPROVED":
-        st.success("审批已通过 → 可到「④ ERP 与到货」写入 ERP。")
+        st.success("审批已通过 → 可到左侧「ERP 与到货」写入 ERP。")
     elif req.state == "REJECTED":
         st.error(f"审批已被 {req.rejected_by} 驳回 → 该采购单不会写入 ERP。")
     elif req.state == "EXECUTED":
@@ -962,7 +1244,7 @@ def _render_m2_tab4(store, role: str) -> None:
     if st.session_state.get("m2_erp_result"):
         st.info("当前数据源是 ERP 只读快照：这里的『写入 ERP』只写本地 ERP 打桩（内存），不会写回那个只读 ERP，也不会在其库里留下任何单据。")
     if not store.orders:
-        st.info("暂无采购单，请先在「③ 采购单与审批」创建。")
+        st.info("暂无采购单，请先在左侧「采购单与审批」创建。")
         return
     po_ids = list(store.orders.keys())
     current = st.session_state.get("m2_po_id")
@@ -1114,101 +1396,104 @@ def _render_m2_tab6(store) -> None:
     st.caption(f"筛选后 {len(view)} / {len(df)} 条｜当前策略版本 {store.policy_version}｜自治档 {store.autonomy}")
 
 
-def render_module2() -> None:
+def render_module2(sub: str = "m2_replenish") -> None:
     _init_m2_state()
-    st.header("📦 模块二 · 供应链计划 Agent")
-    st.caption("亚马逊 FBA 自动补货：补货数量计算 → 供应商选择 → 采购订单 → 审批 → ERP 写入（本地打桩）→ 到货跟踪；"
-               "全程可复算、可审计、可人工把关（权限 + 审批 + 账本）。")
-
-    cur_source = st.session_state.get("m2_data_source", DEMO_SOURCE)
-    source_options = [DEMO_SOURCE, ERP_SOURCE]
-    src = st.selectbox(
-        "数据源", source_options,
-        index=source_options.index(cur_source) if cur_source in source_options else 0,
-        key="m2_source_sel",
-        help="金样演示 = 内置种子数据；ERP 只读快照 = 从 ERP 只读拉取后在本机复算，绝不写回 ERP。",
+    _module_hero(
+        "MODULE 02 · SUPPLY CHAIN",
+        "供应链计划 Agent",
+        "亚马逊 FBA 自动补货：补货数量计算 → 供应商选择 → 采购订单 → 审批 → ERP 写入（本地打桩）→ 到货跟踪；"
+        "全程可复算、可审计、可人工把关（权限 + 审批 + 账本）。",
+        NAV_LABELS.get(sub, sub),
     )
-    if src != cur_source:
-        st.session_state["m2_data_source"] = src
-        st.session_state["m2_handoff_active"] = False
-        if src == DEMO_SOURCE:
-            _reset_m2_store(st.session_state.get("m2_scenario_sel") or "main")
-        else:
-            st.session_state["m2_store"] = None
-            st.session_state["m2_erp_result"] = None
-            st.session_state["m2_erp_sku"] = None
-            st.session_state["m2_erp_verified"] = []
-            st.session_state["m2_erp_built_key"] = None
-            st.session_state["m2_last_rep"] = None
-            st.session_state["m2_po_id"] = None
-            st.session_state["m2_run_id"] = None
-        st.rerun()
 
-    if src == DEMO_SOURCE:
-        c1, c2, c3, c4 = st.columns([1.6, 1.1, 1.0, 1.0])
-        scenario = c1.selectbox("金样场景", list(SCENARIOS.keys()), format_func=lambda k: SCENARIOS[k], key="m2_scenario_sel")
-        role = c2.selectbox("当前角色（RBAC）", ["planner", "buyer", "viewer"], format_func=lambda r: ROLE_LABELS[r], key="m2_role")
-        autonomy = c3.selectbox("自治档位", [x.value for x in AutonomyLevel], key="m2_autonomy")
-        c4.markdown("<br>", unsafe_allow_html=True)
-        if c4.button("重置演示数据", width="stretch"):
-            _reset_m2_store(scenario)
+    with st.container(key="m2_ctx"):
+        cur_source = st.session_state.get("m2_data_source", DEMO_SOURCE)
+        source_options = [DEMO_SOURCE, ERP_SOURCE]
+        src = st.selectbox(
+            "数据源", source_options,
+            index=source_options.index(cur_source) if cur_source in source_options else 0,
+            key="m2_source_sel",
+            help="金样演示 = 内置种子数据；ERP 只读快照 = 从 ERP 只读拉取后在本机复算，绝不写回 ERP。",
+        )
+        if src != cur_source:
+            st.session_state["m2_data_source"] = src
+            st.session_state["m2_handoff_active"] = False
+            if src == DEMO_SOURCE:
+                _reset_m2_store(st.session_state.get("m2_scenario_sel") or "main")
+            else:
+                st.session_state["m2_store"] = None
+                st.session_state["m2_erp_result"] = None
+                st.session_state["m2_erp_sku"] = None
+                st.session_state["m2_erp_verified"] = []
+                st.session_state["m2_erp_built_key"] = None
+                st.session_state["m2_last_rep"] = None
+                st.session_state["m2_po_id"] = None
+                st.session_state["m2_run_id"] = None
             st.rerun()
-    else:
-        c1, c2, c3 = st.columns([1.6, 1.1, 1.0])
-        c1.markdown("<br>", unsafe_allow_html=True)
-        c1.caption("ERP 只读模式：SKU、观察日、预算、合规核实都在下方 ERP 面板里设。")
-        role = c2.selectbox("当前角色（RBAC）", ["planner", "buyer", "viewer"], format_func=lambda r: ROLE_LABELS[r], key="m2_role")
-        autonomy = c3.selectbox("自治档位", [x.value for x in AutonomyLevel], key="m2_autonomy")
 
-    if src == ERP_SOURCE:
-        if not _render_erp_panel():
-            return
-        store = st.session_state["m2_store"]
-        store.autonomy = st.session_state.get("m2_autonomy", AutonomyLevel.SEMI_AUTO.value)
-        sku_key = st.session_state.get("m2_sku", "")
-        role = st.session_state.get("m2_role", "planner")
-        erp_res = st.session_state.get("m2_erp_result")
-        ref = erp_res.erp_reference if erp_res else {}
-        st.caption(f"数据源：ERP 只读快照（拉取于 {erp_res.fetched_at if erp_res else '—'}，只读不写回）｜角色：{ROLE_LABELS.get(role, role)}｜"
-                   f"自治档：{store.autonomy}｜策略版本：{store.policy_version}"
-                   + (f"｜ERP 建议补货量（对照）：{ref.get('suggested_qty')}" if ref else ""))
-    else:
-        store = st.session_state["m2_store"]
-        if store is None:
-            store = build_demo_store(st.session_state.get("m2_scenario_sel") or "main")
-            st.session_state["m2_store"] = store
-        store.autonomy = st.session_state.get("m2_autonomy", autonomy)
-        if store.skus:
-            sku_options = list(store.skus.keys())
-            cur = st.session_state.get("m2_sku")
-            sku_idx = sku_options.index(cur) if cur in sku_options else 0
-            sku_key = st.selectbox("当前 SKU", sku_options, index=sku_idx, key="m2_sku_choice")
-            st.session_state["m2_sku"] = sku_key
+        if src == DEMO_SOURCE:
+            c1, c2, c3, c4 = st.columns([1.6, 1.1, 1.0, 1.0])
+            scenario = c1.selectbox("金样场景", list(SCENARIOS.keys()), format_func=lambda k: SCENARIOS[k], key="m2_scenario_sel")
+            role = c2.selectbox("当前角色（RBAC）", ["planner", "buyer", "viewer"], format_func=lambda r: ROLE_LABELS[r], key="m2_role")
+            autonomy = c3.selectbox("自治档位", [x.value for x in AutonomyLevel], key="m2_autonomy")
+            c4.markdown("<br>", unsafe_allow_html=True)
+            if c4.button("重置演示数据", width="stretch"):
+                _reset_m2_store(scenario)
+                st.rerun()
         else:
-            st.warning("当前 store 没有 SKU 数据，请重置演示数据或通过衔接表单构建。")
-            return
-        if st.session_state.get("m2_handoff_active"):
-            st.caption("当前数据：模块一衔接手填构建（非金样演示）。")
-        _render_handoff()
-        store = st.session_state["m2_store"]
-        sku_key = st.session_state.get("m2_sku", sku_key)
-        role = st.session_state.get("m2_role", "planner")
-        st.caption(f"当前场景：{SCENARIOS.get(scenario, scenario)}｜角色：{ROLE_LABELS.get(role, role)}｜自治档：{store.autonomy}｜策略版本：{store.policy_version}")
+            c1, c2, c3 = st.columns([1.6, 1.1, 1.0])
+            c1.markdown("<br>", unsafe_allow_html=True)
+            c1.caption("ERP 只读模式：SKU、观察日、预算、合规核实都在下方 ERP 面板里设。")
+            role = c2.selectbox("当前角色（RBAC）", ["planner", "buyer", "viewer"], format_func=lambda r: ROLE_LABELS[r], key="m2_role")
+            autonomy = c3.selectbox("自治档位", [x.value for x in AutonomyLevel], key="m2_autonomy")
 
-    t1, t2, t3, t4, t5, t6 = st.tabs([
-        "① 补货计算", "② 供应商选择", "③ 采购单与审批", "④ ERP 与到货", "⑤ 端到端与恢复", "⑥ 审计账本",
-    ])
-    with t1:
+        if src == ERP_SOURCE:
+            if not _render_erp_panel():
+                return
+            store = st.session_state["m2_store"]
+            store.autonomy = st.session_state.get("m2_autonomy", AutonomyLevel.SEMI_AUTO.value)
+            sku_key = st.session_state.get("m2_sku", "")
+            role = st.session_state.get("m2_role", "planner")
+            erp_res = st.session_state.get("m2_erp_result")
+            ref = erp_res.erp_reference if erp_res else {}
+            st.caption(f"数据源：ERP 只读快照（拉取于 {erp_res.fetched_at if erp_res else '—'}，只读不写回）｜角色：{ROLE_LABELS.get(role, role)}｜"
+                       f"自治档：{store.autonomy}｜策略版本：{store.policy_version}"
+                       + (f"｜ERP 建议补货量（对照）：{ref.get('suggested_qty')}" if ref else ""))
+        else:
+            store = st.session_state["m2_store"]
+            if store is None:
+                store = build_demo_store(st.session_state.get("m2_scenario_sel") or "main")
+                st.session_state["m2_store"] = store
+            store.autonomy = st.session_state.get("m2_autonomy", autonomy)
+            if store.skus:
+                sku_options = list(store.skus.keys())
+                cur = st.session_state.get("m2_sku")
+                sku_idx = sku_options.index(cur) if cur in sku_options else 0
+                sku_key = st.selectbox("当前 SKU", sku_options, index=sku_idx, key="m2_sku_choice")
+                st.session_state["m2_sku"] = sku_key
+            else:
+                st.warning("当前 store 没有 SKU 数据，请重置演示数据或通过衔接表单构建。")
+                return
+            if st.session_state.get("m2_handoff_active"):
+                st.caption("当前数据：模块一衔接手填构建（非金样演示）。")
+            _render_handoff()
+            store = st.session_state["m2_store"]
+            sku_key = st.session_state.get("m2_sku", sku_key)
+            role = st.session_state.get("m2_role", "planner")
+            st.caption(f"当前场景：{SCENARIOS.get(scenario, scenario)}｜角色：{ROLE_LABELS.get(role, role)}｜自治档：{store.autonomy}｜策略版本：{store.policy_version}")
+
+    if sub == "m2_replenish":
         _render_m2_tab1(store, sku_key, role)
-    with t2:
-        rec = _render_m2_tab2(store, sku_key)
-    with t3:
+    elif sub == "m2_supplier":
+        _render_m2_tab2(store, sku_key)
+    elif sub == "m2_purchase":
+        rec = _m2_recommendation(store, sku_key)
         _render_m2_tab3(store, sku_key, role, rec)
-    with t4:
+    elif sub == "m2_erp":
         _render_m2_tab4(store, role)
-    with t5:
+    elif sub == "m2_e2e":
         _render_m2_tab5(store, sku_key, role)
-    with t6:
+    elif sub == "m2_ledger":
         _render_m2_tab6(store)
 
 
@@ -1250,18 +1535,21 @@ def _m3_source_panel():
     return st.session_state["m3_dataset"]
 
 
-def render_module3() -> None:
+def render_module3(sub: str = "m3_caliber") -> None:
     _init_m3_state()
-    st.header("💰 模块三 · 利润与对账 Agent")
-    st.caption("四类口径与扣费范围 → 利润桥（历史汇率折算、缺汇率/缺成本即停）→ 敏感性 → 结算对账差异表与排序 → 退款成本回转；"
-               "金额用分币整数 + Decimal 定点，未知项不按 0。")
-    ds = _m3_source_panel()
-    st.caption(f"当前数据源：{ds.source}｜订单 {len(ds.orders)} 条｜结算明细 {len(ds.settlements)} 条｜"
-               f"退款记录 {len(ds.refunds)} 条｜费率版本 {len(ds.fee_rate_versions)} 个")
+    _module_hero(
+        "MODULE 03 · PROFIT & RECONCILIATION",
+        "利润与对账 Agent",
+        "四类口径与扣费范围 → 利润桥（历史汇率折算、缺汇率/缺成本即停）→ 敏感性 → 结算对账差异表与排序 → 退款成本回转；"
+        "金额用分币整数 + Decimal 定点，未知项不按 0。",
+        NAV_LABELS.get(sub, sub),
+    )
+    with st.container(key="m3_ctx"):
+        ds = _m3_source_panel()
+        st.caption(f"当前数据源：{ds.source}｜订单 {len(ds.orders)} 条｜结算明细 {len(ds.settlements)} 条｜"
+                   f"退款记录 {len(ds.refunds)} 条｜费率版本 {len(ds.fee_rate_versions)} 个")
 
-    t1, t2, t3, t4 = st.tabs(["① 口径与利润桥", "② 敏感性与口径穿透", "③ 结算对账差异", "④ 退款成本回转"])
-
-    with t1:
+    if sub == "m3_caliber":
         four = m3_service.four_calibers()
         st.subheader("四类口径定义（任何「利润」都要说明是哪一类）")
         st.dataframe(pd.DataFrame([
@@ -1313,7 +1601,7 @@ def render_module3() -> None:
                 st.dataframe(pd.DataFrame(bridge.charge_scope).rename(columns={"item": "项目", "status": "状态", "note": "说明"}),
                              hide_index=True, width="stretch")
 
-    with t2:
+    elif sub == "m3_sensitivity":
         st.subheader("单因素敏感性（每次只动一个因素，其余不变）")
         skus = ds.skus()
         if not skus:
@@ -1352,7 +1640,7 @@ def render_module3() -> None:
             st.info(f"缺明细 {pen['missing_detail_count']} 单（{('、'.join(pen['missing_order_nos']))}）：{pen['warning']}；"
                     f"需补齐订单范围：{('、'.join(pen['orders_to_complete']))}")
 
-    with t3:
+    elif sub == "m3_reconcile":
         st.subheader("结算对账（匹配键 = 订单号 + 交易类型 + 币种 + 周期）")
         periods = ["全部"] + ds.periods()
         c1, c2 = st.columns([1, 3])
@@ -1417,7 +1705,7 @@ def render_module3() -> None:
                     "金额(分)": b["amount_cents"], "原因": b["reason"],
                 } for b in blocked]), hide_index=True, width="stretch")
 
-    with t4:
+    elif sub == "m3_refund":
         st.subheader("退款成本回转（FR-052）")
         st.caption("退款不自动冲回已核定净成本（auto_reverse_cost=False）；退回可售需检验记录、残次需检验 + 处置记录，缺依据 → 待补证据。")
         rv = m3_service.refund_view(ds)
@@ -1484,18 +1772,21 @@ def _m4_metric_cells(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def render_module4() -> None:
+def render_module4(sub: str = "m4_metrics") -> None:
     _init_m4_state()
-    st.header("📢 模块四 · 广告与经营 Agent")
-    st.caption("别被平均数骗了：同币种 + 同归因窗口分组 → 先加金额再相除 → 漏斗诊断给方向不下因果结论 → 单变量实验单只出建议，"
-               "预算/竞价/否定词调整一律走审批（ADS-003），本系统不执行外部广告修改。")
-    ds = _m4_source_panel()
-    st.caption(f"当前数据源：{ds.source}｜事实 {len(ds.facts)} 条｜活动 {len(ds.campaigns())} 个｜"
-               f"币种 {('、'.join(ds.currencies()) or '—')}｜归因窗口 {('、'.join(str(w) + '天' for w in ds.windows()) or '—')}")
+    _module_hero(
+        "MODULE 04 · ADS & GROWTH",
+        "广告与经营 Agent",
+        "别被平均数骗了：同币种 + 同归因窗口分组 → 先加金额再相除 → 漏斗诊断给方向不下因果结论 → 单变量实验单只出建议，"
+        "预算/竞价/否定词调整一律走审批（ADS-003），本系统不执行外部广告修改。",
+        NAV_LABELS.get(sub, sub),
+    )
+    with st.container(key="m4_ctx"):
+        ds = _m4_source_panel()
+        st.caption(f"当前数据源：{ds.source}｜事实 {len(ds.facts)} 条｜活动 {len(ds.campaigns())} 个｜"
+                   f"币种 {('、'.join(ds.currencies()) or '—')}｜归因窗口 {('、'.join(str(w) + '天' for w in ds.windows()) or '—')}")
 
-    t1, t2, t3, t4, t5 = st.tabs(["① 指标与加权合计", "② 维度读取与诊断", "③ 异常下钻", "④ 实验单与审批", "⑤ 拒绝与边界"])
-
-    with t1:
+    if sub == "m4_metrics":
         cls = m4_service.classroom_view()
         st.subheader("课堂漏斗（10000 曝光 / 200 点击 / 20 单 / 花费 $100 / 归因销售 $800）")
         f = cls["funnel"]
@@ -1546,7 +1837,7 @@ def render_module4() -> None:
             } for b in summary["blocked"]]), hide_index=True, width="stretch")
         st.caption(summary["note"])
 
-    with t2:
+    elif sub == "m4_dimension":
         st.subheader("维度读取（keywords / search-terms / placement）")
         c1, c2, c3, c4, c5, c6 = st.columns(6)
         dim = c1.selectbox("维度", ["keywords", "search-terms", "placement"], key="m4_dim")
@@ -1592,7 +1883,7 @@ def render_module4() -> None:
             st.warning(f"被阻断 {dv['blocked_count']} 条：")
             st.dataframe(pd.DataFrame(dv["blocked"]), hide_index=True, width="stretch")
 
-    with t3:
+    elif sub == "m4_drill":
         st.subheader("异常下钻（保持原筛选条件 → 逐级 keywords / search-terms / placement）")
         c1, c2, c3, c4 = st.columns(4)
         camp3 = c1.selectbox("异常活动", ds.campaigns(), key="m4_drill_camp")
@@ -1632,7 +1923,7 @@ def render_module4() -> None:
             else:
                 st.caption("该层没有数据。")
 
-    with t4:
+    elif sub == "m4_experiment":
         st.subheader("经营模式差异化决策（FR-065：框架，不是统一阈值）")
         mode = st.selectbox("经营模式", ["铺货", "精品", "品牌"], key="m4_mode")
         md = m4_service.mode_view(mode)
@@ -1773,7 +2064,7 @@ def render_module4() -> None:
                     "policy_version": "策略版本", "created_at": "时间",
                 }), hide_index=True, width="stretch")
 
-    with t5:
+    elif sub == "m4_boundary":
         st.subheader("拒绝与阻断（FR-071 / FR-072）")
         for rule in m4_service.boundary_view()["boundary_rules"]:
             st.write(f"- {rule}")
@@ -1793,19 +2084,20 @@ def render_module4() -> None:
 # =====================================================================
 
 def main() -> None:
-    st.title("🛒 跨境电商 Agent 平台")
-    st.caption("选品调研 → 供应链计划 → 利润对账 → 广告经营：计算可复算、写操作走审批、动作留账本。")
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "🔍 模块一 · 选品调研", "📦 模块二 · 供应链计划", "💰 模块三 · 利润对账", "📢 模块四 · 广告经营",
-    ])
-    with tab1:
+    _inject_styles()
+    _render_sidebar()
+    page = st.session_state.get("nav_page", DEFAULT_PAGE)
+    if page not in NAV_LABELS:
+        page = DEFAULT_PAGE
+        st.session_state["nav_page"] = page
+    if page.startswith("m2_"):
+        render_module2(page)
+    elif page.startswith("m3_"):
+        render_module3(page)
+    elif page.startswith("m4_"):
+        render_module4(page)
+    else:
         render_module1()
-    with tab2:
-        render_module2()
-    with tab3:
-        render_module3()
-    with tab4:
-        render_module4()
 
 
 if __name__ == "__main__":
