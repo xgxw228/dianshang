@@ -7,8 +7,14 @@ import unittest
 from module1_research.common import FX_TO_USD_NOTE, fx_source_label, fx_table, to_usd
 from module1_research.handoff import build_handoff_from_result
 from module1_research.manual_quotes import (
+    add_manual_quotes,
+    clear_manual_quotes_for_keyword,
+    load_manual_quotes,
+    lowest_quote,
     manual_quote_cost_usd,
     parse_manual_quotes_csv,
+    quotes_for_keyword,
+    save_manual_quotes,
     validate_manual_quote,
 )
 from module1_research.pipeline import apply_cost_override, pipeline_stage_map, run_pipeline
@@ -203,6 +209,125 @@ class ManualQuoteTest(_PipelineFixture):
         self.assertEqual(len(h["suppliers"]), len(pipeline_stage_map(self.res)["supplier_sourcing"]["result"]["data"]["suppliers"]))
         self.assertTrue(h["supplier_source"]["is_demo"])
         self.assertNotIn("优先使用用户手动录入", h["note"])
+
+    def test_currency_and_mixed_cost(self) -> None:
+        cny = validate_manual_quote({"name": "甲", "price": 72, "currency": "CNY"})
+        usd = validate_manual_quote({"name": "乙", "price": 8, "currency": "usd", "keyword": "宠物饮水机"})
+        self.assertEqual(cny["currency"], "CNY")
+        self.assertEqual(usd["currency"], "USD")
+        self.assertEqual(usd["keyword"], "宠物饮水机")
+        # 72 CNY 折 10 USD；8 USD 更低 → 成本取 8.0
+        self.assertEqual(manual_quote_cost_usd([cny, usd]), 8.0)
+        self.assertEqual(lowest_quote([cny, usd])[0]["name"], "乙")
+        with self.assertRaises(ValueError):
+            validate_manual_quote({"name": "丙", "price": 10, "currency": "XYZ"})
+        # CSV 支持 currency 列；未填默认 CNY
+        rows = parse_manual_quotes_csv("name,price,currency\n乙厂,8,USD\n甲厂,72,\n")
+        self.assertEqual(rows[0]["currency"], "USD")
+        self.assertEqual(rows[1]["currency"], "CNY")
+
+    def test_quotes_scoped_by_keyword(self) -> None:
+        a = validate_manual_quote({"name": "甲", "price": 36, "keyword": "宠物饮水机"})
+        b = validate_manual_quote({"name": "乙", "price": 12, "keyword": "硅胶折叠水瓶"})
+        self.assertEqual([q["name"] for q in quotes_for_keyword([a, b], "宠物饮水机")], ["甲"])
+        self.assertEqual([q["name"] for q in quotes_for_keyword([a, b], "硅胶折叠水瓶")], ["乙"])
+        self.assertEqual(quotes_for_keyword([a, b], "其他"), [])
+        self.assertEqual(quotes_for_keyword([a, b], ""), [])
+
+    def test_save_load_roundtrip_and_disable(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        q = validate_manual_quote({"name": "甲", "price": 36, "currency": "CNY", "lead_time_days": 7,
+                                   "keyword": "宠物饮水机", "moq": 10})
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "sub" / "manual_quotes.json"
+            self.assertEqual(save_manual_quotes([q], p), str(p))
+            self.assertTrue(p.exists())
+            loaded = load_manual_quotes(p)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["name"], "甲")
+            self.assertEqual(loaded[0]["keyword"], "宠物饮水机")
+            self.assertEqual(loaded[0]["lead_time_days"], 7)
+            self.assertEqual(loaded[0]["created_at"], q["created_at"])
+            # 损坏文件 → 空列表，不抛异常
+            p.write_text("{not json", encoding="utf-8")
+            self.assertEqual(load_manual_quotes(p), [])
+        # 关闭持久化 / 文件不存在
+        self.assertEqual(save_manual_quotes([q], "off"), "")
+        self.assertEqual(load_manual_quotes("off"), [])
+        self.assertEqual(load_manual_quotes("/nonexistent/dir/manual_quotes.json"), [])
+
+    def test_handoff_manual_currency_convert_and_lead_time(self) -> None:
+        quotes = [validate_manual_quote({"name": "美厂", "price": 10, "currency": "USD",
+                                         "lead_time_days": 7, "keyword": "宠物饮水机"})]
+        h = build_handoff_from_result(self.res, manual_quotes=quotes)
+        row = h["suppliers"][0]
+        self.assertEqual(row["price"], 72.0)  # 10 USD × 7.2 → 人民币口径
+        self.assertEqual(row["currency"], "CNY")
+        self.assertEqual(row["original_currency"], "USD")
+        self.assertEqual(row["lead_time_days"], 7)
+        self.assertIn("原币 USD", row["quality_note"])
+        self.assertIn("折 ¥72", row["quality_note"])
+        self.assertEqual(h["cost_price_usd"], 10.0)
+
+    def test_add_merges_disk_changes_from_other_session(self) -> None:
+        """跨会话追加：后保存的会话不抹掉另一个会话已写入磁盘的报价。"""
+        import tempfile
+        from pathlib import Path
+
+        a1 = validate_manual_quote({"name": "甲", "price": 36, "keyword": "宠物饮水机"})
+        a2 = validate_manual_quote({"name": "乙", "price": 12, "keyword": "硅胶折叠水瓶"})
+        a3 = validate_manual_quote({"name": "丙", "price": 20, "keyword": "宠物饮水机"})
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "manual_quotes.json"
+            all_a, saved = add_manual_quotes([a1], current=[], path=p)
+            self.assertEqual(saved, str(p))
+            # 会话 B 持有更早的空快照，保存乙 → 甲不能被抹掉
+            all_b, _ = add_manual_quotes([a2], current=[], path=p)
+            self.assertEqual([q["name"] for q in all_b], ["甲", "乙"])
+            # 会话 A 仍拿着旧快照 [甲] 再保存丙 → 乙不能被抹掉
+            all_a2, saved2 = add_manual_quotes([a3], current=[a1], path=p)
+            self.assertTrue(saved2)
+            self.assertEqual([q["name"] for q in all_a2], ["甲", "乙", "丙"])
+            self.assertEqual([q["name"] for q in load_manual_quotes(p)], ["甲", "乙", "丙"])
+            # 重复添加同一条不重复入库
+            again, _ = add_manual_quotes([a1], current=all_a2, path=p)
+            self.assertEqual(len(again), 3)
+        # 写盘失败：内存合并结果照常返回，写入路径为空串
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = Path(tmp) / "manual_quotes.json"
+            blocked.mkdir()
+            merged, saved3 = add_manual_quotes([a1], current=[], path=blocked)
+            self.assertEqual(saved3, "")
+            self.assertEqual([q["name"] for q in merged], ["甲"])
+
+    def test_clear_only_current_keyword_and_keeps_other_sessions(self) -> None:
+        """清空只删当前关键词；保存前重读磁盘，保留别的会话新增的其他关键词报价。"""
+        import tempfile
+        from pathlib import Path
+
+        q_a = validate_manual_quote({"name": "甲", "price": 36, "keyword": "宠物饮水机"})
+        q_b = validate_manual_quote({"name": "乙", "price": 12, "keyword": "硅胶折叠水瓶"})
+        q_c = validate_manual_quote({"name": "丙", "price": 9, "keyword": "猫抓板"})
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "manual_quotes.json"
+            add_manual_quotes([q_a, q_b], current=[], path=p)
+            # 另一个会话新增了其他关键词的丙（磁盘最新），但当前会话快照里没有丙
+            add_manual_quotes([q_c], current=[q_a, q_b], path=p)
+            rest, removed, saved = clear_manual_quotes_for_keyword("宠物饮水机", current=[q_a], path=p)
+            self.assertEqual(removed, 1)
+            self.assertEqual(saved, str(p))
+            self.assertEqual([q["name"] for q in rest], ["乙", "丙"])
+            self.assertEqual([q["name"] for q in load_manual_quotes(p)], ["乙", "丙"])
+        # 写盘失败：返回空串，由调用方决定提示；内存仍按意图清掉当前关键词
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = Path(tmp) / "manual_quotes.json"
+            blocked.mkdir()
+            rest2, removed2, saved2 = clear_manual_quotes_for_keyword("宠物饮水机", current=[q_a], path=blocked)
+            self.assertEqual(removed2, 1)
+            self.assertEqual(rest2, [])
+            self.assertEqual(saved2, "")
 
 
 if __name__ == "__main__":

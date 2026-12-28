@@ -20,6 +20,7 @@ from module2_supply.models import (
     Supplier,
 )
 from module2_supply.purchase import ERPStub
+from module1_research.common import FX_CNY_PER_USD, fx_table, to_usd
 from module1_research.manual_quotes import manual_quote_cost_usd
 from module2_supply.repositories import SupplyChainStore
 
@@ -79,16 +80,36 @@ def build_handoff_from_result(result: dict[str, Any], manual_quotes: Optional[li
 
     manual_used = bool(manual_quotes)
     if manual_used:
-        rows = [{
-            "name": q.get("name", ""),
-            "platform": q.get("platform", "1688"),
-            "price": q.get("price"),
-            "moq": q.get("min_order_qty"),
-            "store_rating": None,
-            "total_revenue": None,
-            "product_url": q.get("product_url", ""),
-            "quality_note": "用户录入报价（非爬取，采购前需人工核实）",
-        } for q in (manual_quotes or [])]
+        # 模块二供应商报价是人民币口径：手报价若是外币，按当前汇率折成 CNY 再带入（原币与折算值写进质量备注）
+        cny_rate = fx_table().get("CNY") or FX_CNY_PER_USD
+        manual_rows: list[dict[str, Any]] = []
+        for q in (manual_quotes or []):
+            ccy = str(q.get("currency") or "CNY").upper()
+            raw_price = float(q.get("price") or 0)
+            if ccy == "CNY":
+                cny_price: Optional[float] = round(raw_price, 2)
+                note = "用户录入报价（非爬取，采购前需人工核实）"
+            else:
+                usd = to_usd(raw_price, ccy)
+                cny_price = round(usd * cny_rate, 2) if usd is not None else None
+                note = (f"用户录入报价（原币 {ccy} {raw_price:g}，按当前汇率约折 ¥{cny_price:g}；非爬取，采购前需人工核实）"
+                        if cny_price is not None else
+                        f"用户录入报价（原币 {ccy} {raw_price:g}，无可用汇率未折算；非爬取，采购前需人工核实）")
+            manual_rows.append({
+                "name": q.get("name", ""),
+                "platform": q.get("platform", "1688"),
+                "price": cny_price,
+                "currency": "CNY",
+                "original_currency": ccy,
+                "original_price": raw_price,
+                "moq": q.get("min_order_qty"),
+                "store_rating": None,
+                "total_revenue": None,
+                "product_url": q.get("product_url", ""),
+                "quality_note": note,
+                "lead_time_days": q.get("lead_time_days"),
+            })
+        rows = manual_rows
     manual_cost = manual_quote_cost_usd(manual_quotes or []) if manual_used else None
     supplier_source = (
         {"source": "用户录入（非爬取）", "confidence": "Medium", "is_demo": False,

@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 from datetime import date
@@ -25,12 +26,18 @@ import streamlit as st
 from core.llm import LLMClient
 from core.settings import get_settings
 from module1_research.cache import TTLCache
-from module1_research.common import money
+from module1_research.common import fx_table, money
 from module1_research.handoff import build_handoff_from_result, build_store_from_handoff
 from module1_research.intent import INTENT_LABELS, INTENTS, route
 from module1_research.manual_quotes import (
+    add_manual_quotes,
+    clear_manual_quotes_for_keyword,
+    load_manual_quotes,
+    lowest_quote,
     manual_quote_cost_usd,
+    manual_quotes_path,
     parse_manual_quotes_csv,
+    quotes_for_keyword,
     validate_manual_quote,
 )
 from module1_research.pipeline import STAGE_DEFS, apply_cost_override
@@ -373,7 +380,9 @@ def _init_m1_state() -> None:
     for key in ("m1_last", "m1_handoff"):
         if key not in st.session_state:
             st.session_state[key] = None
-    st.session_state.setdefault("m1_manual_quotes", [])
+    if "m1_manual_quotes" not in st.session_state:
+        # 手动报价保存在本地 manual_quotes.json（MANUAL_QUOTES_PATH 可覆盖，off 关闭持久化）
+        st.session_state["m1_manual_quotes"] = load_manual_quotes()
 
 
 def _source_banner(env: dict[str, Any]) -> None:
@@ -426,55 +435,89 @@ def _brand_coverage_text(comps: list[dict[str, Any]]) -> str:
             "竞品按预估销量排序，品牌补抓按搜索排名等间隔抽样，两者排序口径不同。")
 
 
-def _render_manual_supplier_quotes(prefix: str) -> None:
-    """用户手动录入真实供应商报价（表单 / CSV），标注非爬取；供 handoff 优先使用。"""
-    quotes = st.session_state.setdefault("m1_manual_quotes", [])
+def _quote_save_note(saved: str) -> str:
+    """手动报价未写入磁盘时的提示：关闭持久化与写盘失败分开说明。"""
+    if saved:
+        return ""
+    if manual_quotes_path() is None:
+        return "（持久化已关闭：MANUAL_QUOTES_PATH=off，仅本次会话有效）"
+    return "（本地保存失败，刷新后会丢失）"
+
+
+def _render_manual_supplier_quotes(prefix: str, keyword: str = "") -> None:
+    """用户手动录入真实供应商报价（表单 / CSV），标注非爬取；按当前关键词隔离并保存到本地。
+
+    - 只显示 / 使用当前 keyword 的报价（避免 A 产品报价串到 B 产品）；
+    - 每条报价带币种（默认 CNY），成本参考 = 各条按当前汇率折 USD 后的最小值；
+    - 保存到本地 manual_quotes.json（MANUAL_QUOTES_PATH 可覆盖，off 关闭持久化）。
+    """
+    kw = (keyword or "").strip()
+    quotes_all = st.session_state.setdefault("m1_manual_quotes", [])
+    quotes = quotes_for_keyword(quotes_all, kw)
     flash = st.session_state.pop("m1_quote_flash", None)
     if flash:
         st.success(flash)
     st.markdown("**用户录入的真实供应商报价（非爬取）**")
     st.caption("1688 有反爬，本系统不处理、不绕过；询价得到的真实报价可在此用表单或 CSV 录入，"
-               "标注「用户录入（非爬取）」，送入供应链计划时优先于演示兜底。")
+               f"标注「用户录入（非爬取）」，按当前关键词「{kw or '未指定'}」保存到本地并优先于演示兜底。")
     if quotes:
         st.dataframe(pd.DataFrame(quotes), width="stretch", hide_index=True)
-        cost_usd = manual_quote_cost_usd(quotes)
-        low_price = min(float(q["price"]) for q in quotes)
-        st.caption(f"已录入 {len(quotes)} 条；最低单价 ¥{low_price:.2f}"
-                   + (f" ≈ ${cost_usd:.2f}/件（按当前 CNY 汇率）" if cost_usd else ""))
-        if st.button("清空手动报价", key=f"{prefix}_manual_clear"):
-            st.session_state["m1_manual_quotes"] = []
-            st.session_state["m1_quote_flash"] = "已清空手动报价（演示供应商结果不受影响）。"
+        low_q, low_usd = lowest_quote(quotes)
+        low_txt = (f"最低单价 {money(low_q['price'], low_q.get('currency', 'CNY'))} ≈ ${low_usd:.2f}/件（按当前汇率）"
+                   if low_q and low_usd is not None else "")
+        st.caption(f"已录入 {len(quotes)} 条（当前关键词）；{low_txt}")
+        if st.button("清空当前关键词的报价", key=f"{prefix}_manual_clear"):
+            # 先重读磁盘再过滤，保留其他关键词与别的会话新增的报价
+            rest, removed, saved = clear_manual_quotes_for_keyword(kw, quotes_all)
+            st.session_state["m1_manual_quotes"] = rest
+            msg = f"已清空关键词「{kw or '未指定'}」的 {removed} 条手动报价（其他关键词的报价不受影响）。"
+            if not saved:
+                msg += ("（未写入磁盘：持久化已关闭，刷新后恢复）" if manual_quotes_path() is None
+                        else "（未写入磁盘：本地保存失败，刷新后可能恢复）")
+            st.session_state["m1_quote_flash"] = msg
             st.rerun()
+    choices = ["CNY"] + [c for c in sorted(fx_table()) if c != "CNY"]
     with st.expander("➕ 录入手动报价（表单或 CSV）", expanded=not quotes):
         with st.form(f"{prefix}_manual_form"):
             f1, f2, f3, f4 = st.columns(4)
             name = f1.text_input("供应商名称", key=f"{prefix}_mq_name")
-            price = f2.number_input("单价（CNY）", min_value=0.01, value=50.0, step=1.0, key=f"{prefix}_mq_price")
-            moq = f3.number_input("MOQ（件）", min_value=1, value=10, step=1, key=f"{prefix}_mq_moq")
-            lead = f4.number_input("交期（天，0=不填）", min_value=0, value=0, step=1, key=f"{prefix}_mq_lead")
-            f5, f6 = st.columns(2)
-            url = f5.text_input("产品链接（可选）", key=f"{prefix}_mq_url")
-            platform = f6.text_input("平台", value="1688", key=f"{prefix}_mq_platform")
+            price = f2.number_input("单价", min_value=0.01, value=50.0, step=1.0, key=f"{prefix}_mq_price")
+            currency = f3.selectbox("币种", choices, index=0, key=f"{prefix}_mq_currency")
+            moq = f4.number_input("MOQ（件）", min_value=1, value=10, step=1, key=f"{prefix}_mq_moq")
+            f5, f6, f7 = st.columns(3)
+            lead = f5.number_input("交期（天，0=不填）", min_value=0, value=0, step=1, key=f"{prefix}_mq_lead")
+            url = f6.text_input("产品链接（可选）", key=f"{prefix}_mq_url")
+            platform = f7.text_input("平台", value="1688", key=f"{prefix}_mq_platform")
             added = st.form_submit_button("保存这条真实报价", type="primary")
         if added:
             try:
-                q = validate_manual_quote({"name": name, "price": price, "min_order_qty": moq,
-                                           "lead_time_days": lead, "product_url": url, "platform": platform})
-                st.session_state["m1_manual_quotes"] = quotes + [q]
-                st.session_state["m1_quote_flash"] = f"已保存：{q['name']}（¥{q['price']}/件，用户录入）。"
+                q = validate_manual_quote({"name": name, "price": price, "currency": currency,
+                                           "min_order_qty": moq, "lead_time_days": lead,
+                                           "product_url": url, "platform": platform, "keyword": kw})
+                new_all, saved = add_manual_quotes([q], current=quotes_all)
+                st.session_state["m1_manual_quotes"] = new_all
+                st.session_state["m1_quote_flash"] = (
+                    f"已保存：{q['name']}（{money(q['price'], q['currency'])}/件，用户录入）。"
+                    + _quote_save_note(saved))
                 st.rerun()
             except ValueError as exc:
                 st.error(f"保存失败：{exc}")
-        up = st.file_uploader("或上传报价 CSV（列：name,price,moq,lead_time_days,url,platform）",
-                              type=["csv"], key=f"{prefix}_mq_csv")
+        up = st.file_uploader(
+            "或上传报价 CSV（列：name,price,currency,moq,lead_time_days,url,platform；currency 默认 CNY）",
+            type=["csv"], key=f"{prefix}_mq_csv")
         if up is not None:
             sig = f"{up.name}:{up.size}"
             if st.session_state.get(f"{prefix}_mq_sig") != sig:
                 try:
                     rows = parse_manual_quotes_csv(up.getvalue().decode("utf-8-sig"))
-                    st.session_state["m1_manual_quotes"] = quotes + rows
+                    for r in rows:
+                        r["keyword"] = kw
+                    new_all, saved = add_manual_quotes(rows, current=quotes_all)
+                    st.session_state["m1_manual_quotes"] = new_all
                     st.session_state[f"{prefix}_mq_sig"] = sig
-                    st.session_state["m1_quote_flash"] = f"已从 CSV 导入 {len(rows)} 条手动报价（用户录入，非爬取）。"
+                    st.session_state["m1_quote_flash"] = (
+                        f"已从 CSV 导入 {len(rows)} 条手动报价（用户录入，非爬取）。"
+                        + _quote_save_note(saved))
                     st.rerun()
                 except ValueError as exc:
                     st.error(f"CSV 导入失败：{exc}")
@@ -667,12 +710,23 @@ def _render_pipeline(result: dict[str, Any]) -> None:
             ]
             st.dataframe(pd.DataFrame(items), width="stretch", hide_index=True)
             st.code(pf["formula"])
+            # 成本输入框按「关键词+站点+当前成本+来源」换 key：切换产品 / 重算后都会重置为新成本，
+            # 不再残留上一个产品填过的旧值（旧 key 一并清掉，避免同产品重跑回来又顶出旧输入）。
+            _cost_sig = "|".join([
+                str(result.get("keyword", "")), str(result.get("marketplace", "")),
+                str(pf.get("cost_price")), str(pf.get("cost_source", "")),
+            ])
+            _cost_key = "m1_cost_override_val::" + hashlib.md5(_cost_sig.encode("utf-8")).hexdigest()[:10]
+            for _old_key in [k for k in st.session_state.keys()
+                             if isinstance(k, str) and k.startswith("m1_cost_override_val::")
+                             and k != _cost_key]:
+                del st.session_state[_old_key]
             with st.form("m1_cost_form"):
                 fc1, fc2 = st.columns([1.2, 1.1])
                 new_cost = fc1.number_input(
                     "成本价（USD，输入真实采购成本）", min_value=0.01,
                     value=round(float(pf["cost_price"]), 2), step=0.5, format="%.2f",
-                    key="m1_cost_override_val",
+                    key=_cost_key,
                 )
                 cost_submitted = fc2.form_submit_button("按此成本重算利润与综合分", type="primary")
             if cost_submitted:
@@ -687,10 +741,12 @@ def _render_pipeline(result: dict[str, Any]) -> None:
                     st.rerun()
                 except ValueError as exc:
                     st.error(f"重算失败：{exc}")
-            if st.session_state.get("m1_manual_quotes"):
-                _mc = manual_quote_cost_usd(st.session_state["m1_manual_quotes"])
+            _manual_here = quotes_for_keyword(
+                st.session_state.get("m1_manual_quotes") or [], str(result.get("keyword") or ""))
+            if _manual_here:
+                _mc = manual_quote_cost_usd(_manual_here)
                 if _mc:
-                    st.caption(f"提示：已录入手动报价，最低约 ${_mc:.2f}/件（按当前 CNY 汇率）；"
+                    st.caption(f"提示：当前关键词已录入手动报价，最低约 ${_mc:.2f}/件（按当前汇率）；"
                                "可填入上方成本价后点「按此成本重算利润与综合分」。")
         else:
             st.info("利润测算阶段未完成（可能已提前终止）。")
@@ -705,7 +761,7 @@ def _render_pipeline(result: dict[str, Any]) -> None:
                 st.info("筛选后无匹配供应商。")
         else:
             st.info("供应商寻源阶段未完成。")
-        _render_manual_supplier_quotes("m1pipe")
+        _render_manual_supplier_quotes("m1pipe", str(result.get("keyword") or ""))
 
     with tabs[4]:
         meta = result.get("report_meta", {})
@@ -718,7 +774,8 @@ def _render_pipeline(result: dict[str, Any]) -> None:
             st.json({s["key"]: (s.get("result") or {}).get("data") for s in result["stages"] if s.get("result")})
 
     st.divider()
-    _manual_quotes_now = st.session_state.get("m1_manual_quotes") or []
+    _manual_quotes_now = quotes_for_keyword(
+        st.session_state.get("m1_manual_quotes") or [], str(result.get("keyword") or ""))
     if (sp_env and sp and sp.get("suppliers")) or _manual_quotes_now:
         if st.button("📦 送入供应链计划（只带能对应上的字段）", type="primary"):
             st.session_state["m1_handoff"] = build_handoff_from_result(
@@ -845,7 +902,7 @@ def _render_tool(intent: str, env: dict[str, Any]) -> None:
             st.caption(f"报价区间 {d.get('price_range')}（{d.get('currency')}）｜共 {d.get('count')} 家｜价格升序")
         else:
             st.info("筛选后无匹配供应商。")
-        _render_manual_supplier_quotes("m1tool")
+        _render_manual_supplier_quotes("m1tool", str(d.get("product_name") or ""))
     elif intent == "overall_score":
         c = st.columns(3)
         c[0].metric("综合得分", d["overall_score"])
@@ -1140,8 +1197,9 @@ def _render_handoff() -> None:
     if not handoff:
         return
     st.markdown("### 🔗 模块一 → 供应链计划 衔接：补齐缺失字段")
-    st.info("模块一只带入能对应上的字段（供应商名称、报价 CNY、MOQ、质量参考）；模块一没有的字段标 * 必填，需手动填写。"
-            "缺任一必填项按 9.2.3 遇阻即停，不自动补默认值。")
+    st.info("模块一只带入能对应上的字段（供应商名称、报价与币种、MOQ、交期〔手报价录入过则预填〕、质量参考）；"
+            "外币报价按当前汇率折成人民币带入，原始币种与金额写入供应商的质量备注。"
+            "模块一没有的字段标 * 必填，需手动填写；缺任一必填项按 9.2.3 遇阻即停，不自动补默认值。")
     suppliers = handoff.get("suppliers", [])
     kw = handoff.get("keyword", "")
     with st.form("m2_handoff_form"):
@@ -1163,7 +1221,7 @@ def _render_handoff() -> None:
         cancelled = c4.text_input("窗口取消数", value="0")
         is_promo = st.checkbox("该窗口是活动窗口（活动窗口不算自然销量窗口）", value=False)
 
-        st.markdown("**② 供应商（来自模块一；交期与合规须手填）**")
+        st.markdown("**② 供应商（来自模块一；交期已录入则预填，合规须手填）**")
         supplier_rows: list[dict[str, Any]] = []
         for i, s in enumerate(suppliers):
             with st.container(border=True):
@@ -1171,7 +1229,8 @@ def _render_handoff() -> None:
                 a.markdown(f"**{s['name']}**  \n{s.get('quality_note', '')}  \n平台 {s.get('platform')}｜[来源链接]({s.get('product_url', '')})")
                 price = b.text_input("报价(¥)*", value=str(s.get("price", "")), key=f"hs_price_{i}_{kw}")
                 moq = c.text_input("MOQ*", value=str(s.get("moq", "")), key=f"hs_moq_{i}_{kw}")
-                st_lead = d.text_input("交期(天)*", value="", key=f"hs_lead_{i}_{kw}")
+                _lead_prefill = "" if s.get("lead_time_days") in (None, "") else str(s.get("lead_time_days"))
+                st_lead = d.text_input("交期(天)*", value=_lead_prefill, key=f"hs_lead_{i}_{kw}")
                 compliance = e.selectbox("合规*", ["待填", "ok", "pending", "rejected"], key=f"hs_comp_{i}_{kw}")
                 qnote = f.text_input("质量备注", value=s.get("quality_note", ""), key=f"hs_note_{i}_{kw}")
                 supplier_rows.append({"name": s["name"], "price": price, "moq": moq, "lead_time_days": st_lead,
@@ -1321,6 +1380,10 @@ def _render_m2_tab2(store, sku_key: str) -> dict[str, Any]:
 def _render_m2_tab3(store, sku_key: str, role: str, rec: dict[str, Any]) -> None:
     st.markdown("##### FR-027 / FR-029 采购订单创建与审批流转")
     st.caption("规则（已确认）：采购单一律走审批（写操作更严）；货值 ≤ 50 万 → 采购经理一级审批，> 50 万 → 采购经理 + 财务 + 负责人会签。")
+    _approval_flash = st.session_state.pop("m2_approval_flash", None)
+    if _approval_flash:
+        _flash_kind, _flash_msg = _approval_flash
+        (st.success if _flash_kind == "success" else st.warning)(_flash_msg)
     rep = st.session_state.get("m2_last_rep")
     calc = (rep or {}).get("calculation") or {}
     best = rec.get("recommendation", {}).get("supplier")
@@ -1378,14 +1441,14 @@ def _render_m2_tab3(store, sku_key: str, role: str, rec: dict[str, Any]) -> None
         if c2.button("✅ 批准", key=f"m2_approve_{req.approval_id}", width="stretch"):
             try:
                 approve(req, approver)
-                st.success(f"{approver} 已批准，当前状态 {req.state}")
+                st.session_state["m2_approval_flash"] = ("success", f"{approver} 已批准，当前状态 {req.state}")
                 st.rerun()
             except IllegalTransition as exc:
                 st.error(f"审批失败：{exc}")
         if c3.button("❌ 驳回", key=f"m2_reject_{req.approval_id}", width="stretch"):
             try:
                 reject(req, approver)
-                st.warning(f"{approver} 已驳回，当前状态 {req.state}")
+                st.session_state["m2_approval_flash"] = ("warning", f"{approver} 已驳回，当前状态 {req.state}")
                 st.rerun()
             except IllegalTransition as exc:
                 st.error(f"驳回失败：{exc}")
@@ -1459,6 +1522,9 @@ def _render_m2_tab4(store, role: str) -> None:
 
 def _render_m2_tab5(store, sku_key: str, role: str) -> None:
     st.markdown("##### FR-034 / FR-035 / FR-041 端到端编排、检查点恢复、自然语言解释")
+    _e2e_flash = st.session_state.pop("m2_e2e_flash", None)
+    if _e2e_flash:
+        st.success(_e2e_flash)
     c1, c2, c3 = st.columns([1, 1, 1.6])
     as_of = c1.text_input("端到端观察日", value=st.session_state.get("m2_as_of", AS_OF), key="m2_e2e_as_of")
     idem = c2.text_input("端到端幂等键", value="e2e-1", key="m2_e2e_idem")
@@ -1470,7 +1536,7 @@ def _render_m2_tab5(store, sku_key: str, role: str) -> None:
             st.session_state["m2_run_id"] = run.run_id
             st.session_state["m2_as_of"] = as_of.strip()
             st.session_state["m2_po_id"] = (run.purchase_order or {}).get("po_id") or st.session_state.get("m2_po_id")
-            st.success(f"运行 {run.run_id} 完成，状态：{run.status}")
+            st.session_state["m2_e2e_flash"] = f"运行 {run.run_id} 完成，状态：{run.status}"
             st.rerun()
         except (PermissionDenied, PolicyDenied, ValueError, IllegalTransition) as exc:
             st.error(f"运行失败：{type(exc).__name__}: {exc}")
