@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Optional
 
 from module2_supply import control_plane, rbac
@@ -258,11 +259,23 @@ class AdsActionCenter:
         return {"approval_id": approval_id, "state": req.state, "rejected_by": req.rejected_by,
                 "executable": False, "boundary_note": "已拒绝：建议单不产生任何外部修改"}
 
-    def confirm_manual_executed(self, approval_id: str, *, role: str, note: str = "") -> dict[str, Any]:
-        """人工在广告后台执行完后回填确认（系统本身从未调用外部广告接口）。"""
+    def confirm_manual_executed(self, approval_id: str, *, role: str, note: str = "",
+                                operator: str = "") -> dict[str, Any]:
+        """人工在广告后台执行完后回填确认（系统本身从未调用外部广告接口）。
+
+        记录执行人 / 执行时间 / 备注到审批元数据（approval_view 与执行单导出可查），
+        同时追加一条 ads_manual_confirmation 账本记录。
+        """
         rbac.require(role, "resume")
         req = self._get(approval_id)
         control_plane.mark_executed(req)
+        note_text = (note or "").strip() or "人工确认已在广告后台执行"
+        execution = {
+            "operator": (operator or "").strip() or "未填写",
+            "confirmed_at": datetime.now().isoformat(timespec="seconds"),
+            "note": note_text,
+        }
+        self.meta[approval_id]["execution"] = execution
         self.store.append_ledger(
             action_type="ads_manual_confirmation",
             object_ref=req.object_ref,
@@ -271,8 +284,61 @@ class AdsActionCenter:
             approval_id=approval_id,
             idempotency_key=None,
         )
-        return {"approval_id": approval_id, "state": req.state, "note": note or "人工确认已在广告后台执行",
+        return {"approval_id": approval_id, "state": req.state, "note": note_text,
+                "operator": execution["operator"], "confirmed_at": execution["confirmed_at"],
                 "system_executed_external_change": False}
+
+    def log_execution_sheet_export(self, approval_ids: list[str], *, format: str = "csv") -> dict[str, Any]:
+        """记录一次「执行单导出」到动作账本（导出本身只读，不产生外部写操作）。"""
+        ids = [str(x) for x in approval_ids]
+        rec = self.store.append_ledger(
+            action_type="ads_execution_sheet_exported",
+            object_ref=",".join(ids) if ids else "(empty)",
+            risk_level="LOW",
+            outcome=f"exported_{len(ids)}_rows_{format}",
+            approval_id=None,
+            idempotency_key=None,
+        )
+        return {"record_id": rec.record_id, "exported_count": len(ids), "format": format}
+
+
+def execution_sheet_rows(store: SupplyChainStore, center: Optional[AdsActionCenter] = None) -> list[dict[str, Any]]:
+    """生成广告「人工执行单」行：供运营照单在广告后台操作（系统只导出，不调用外部广告接口）。"""
+    rows: list[dict[str, Any]] = []
+    for req in store.approvals.values():
+        if not req.approval_id.startswith("APR-ADS-"):
+            continue
+        extra = center.meta.get(req.approval_id, {}) if center else {}
+        draft = extra.get("draft") or {}
+        ex = extra.get("execution") or {}
+        budget = draft.get("budget_cap_cents")
+        rows.append({
+            "审批单": req.approval_id,
+            "实验单": draft.get("experiment_id", ""),
+            "状态": req.state,
+            "风险": extra.get("risk", ""),
+            "路由": extra.get("route", ""),
+            "对象类型": draft.get("object_type", ""),
+            "对象": draft.get("object_ref") or req.object_ref,
+            "当前状态": draft.get("current_state", ""),
+            "唯一主改动": draft.get("sole_change", ""),
+            "主指标": draft.get("primary_metric", ""),
+            "守护指标": draft.get("guardrail_metric", ""),
+            "日期窗口": draft.get("date_window", ""),
+            "人群/流量条件": draft.get("population", ""),
+            "预算上限(元)": round(budget / 100.0, 2) if isinstance(budget, int) else "",
+            "停止线": draft.get("stop_line", ""),
+            "回退动作": draft.get("rollback_action", ""),
+            "负责人": draft.get("owner", ""),
+            "观察天数": draft.get("observe_days", ""),
+            "需审批人": "、".join(req.required_approvers),
+            "已批准": "、".join(req.approved_by),
+            "可执行方式": "人工在广告后台执行（系统不调用外部广告接口）",
+            "执行人": ex.get("operator", ""),
+            "执行时间": ex.get("confirmed_at", ""),
+            "执行备注": ex.get("note", ""),
+        })
+    return rows
 
 
 def approval_view(store: SupplyChainStore, center: Optional[AdsActionCenter] = None) -> dict[str, Any]:
@@ -292,6 +358,7 @@ def approval_view(store: SupplyChainStore, center: Optional[AdsActionCenter] = N
             "risk": extra.get("risk"),
             "route": extra.get("route"),
             "draft": extra.get("draft"),
+            "execution": extra.get("execution"),
         })
     ledger = [
         {"record_id": r.record_id, "action_type": r.action_type, "object_ref": r.object_ref,

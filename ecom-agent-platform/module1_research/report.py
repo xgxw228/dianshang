@@ -260,13 +260,15 @@ def _sec_profit(ctx: dict[str, Any]) -> str:
     selling_desc = "输入（USD 口径）"
     if src != "USD":
         if fx.get("selling_price_usd") is not None:
+            rate_note = fx.get("rate_note") or FX_TO_USD_NOTE
             selling_desc = (f"由竞品中位价 {money(fx.get('source_median'), src)} 按 "
-                            f"1 USD = {fx.get('rate'):g} {src} 近似换算（{FX_TO_USD_NOTE}）")
+                            f"1 USD = {fx.get('rate'):g} {src} 近似换算（{rate_note}）")
         else:
-            selling_desc = f"{src} 无静态汇率，未换算，回退默认售价（USD 口径）"
+            selling_desc = f"{src} 无静态汇率/配置汇率，未换算，回退默认售价（USD 口径）"
+    cost_basis = p.get("cost_basis") or "演示货源最低报价 ÷ 7.2（默认成本估算，非真实报价）"
     items = [
         ["售价", p["selling_price"], selling_desc],
-        ["成本价", p["cost_price"], "输入（取演示货源最低报价 ÷ 7.2 作为默认成本估算）"],
+        ["成本价", p["cost_price"], cost_basis],
         ["佣金", p["referral_fee"], "max(0.30, 售价 × 15%)"],
         ["FBA 配送费", p["fba_fulfillment"], f"{p['fba_tier_label']}（{p['fba_tier']}）"],
         ["仓储费", p["storage_fee"], f"体积 {p['inputs']['volume_cuft']} 立方英尺 × 0.87 × {p['storage_months']:g} 月"],
@@ -282,7 +284,8 @@ def _sec_profit(ctx: dict[str, Any]) -> str:
         [_evidence_row(ctx, key, f"净利润 ${p['net_profit']}，利润率 {p['profit_margin']}%", p.get("formula", ""))],
     )
     return ("## 五、利润测算\n\n" + table + "\n\n" + ev
-            + "\n> 注：费率表为教学口径估算，非 Amazon 实时费率；非 USD 站点售价按静态近似汇率（教学口径，非实时）换算成 USD 后代入。"
+            + "\n> 注：费率表为教学口径估算，非 Amazon 实时费率；非 USD 站点售价按该结果使用的汇率口径"
+              "（静态近似或 FX_RATES 配置，均非实时）换算成 USD 后代入。成本价为演示估算时不代表真实采购价。"
               "真实利润请按平台费用计算器复算。\n")
 
 

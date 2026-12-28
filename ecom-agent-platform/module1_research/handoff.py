@@ -20,6 +20,7 @@ from module2_supply.models import (
     Supplier,
 )
 from module2_supply.purchase import ERPStub
+from module1_research.manual_quotes import manual_quote_cost_usd
 from module2_supply.repositories import SupplyChainStore
 
 MISSING_FIELDS = [
@@ -37,8 +38,12 @@ MISSING_FIELDS = [
 ]
 
 
-def build_handoff_from_result(result: dict[str, Any]) -> dict[str, Any]:
-    """从 Pipeline 结果提取可衔接字段。缺模块一结果时返回带空列表的骨架。"""
+def build_handoff_from_result(result: dict[str, Any], manual_quotes: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    """从 Pipeline 结果提取可衔接字段。缺模块一结果时返回带空列表的骨架。
+
+    传入 manual_quotes（用户手动录入的真实报价）时优先于阶段结果（含演示兜底）：
+    供应商行与成本参考都取手动报价，标注「用户录入（非爬取）」。
+    """
     stages = {s["key"]: s for s in result.get("stages", [])}
 
     def _data(key: str) -> Optional[dict[str, Any]]:
@@ -72,22 +77,43 @@ def build_handoff_from_result(result: dict[str, Any]) -> dict[str, Any]:
             "quality_note": quality_note,
         })
 
+    manual_used = bool(manual_quotes)
+    if manual_used:
+        rows = [{
+            "name": q.get("name", ""),
+            "platform": q.get("platform", "1688"),
+            "price": q.get("price"),
+            "moq": q.get("min_order_qty"),
+            "store_rating": None,
+            "total_revenue": None,
+            "product_url": q.get("product_url", ""),
+            "quality_note": "用户录入报价（非爬取，采购前需人工核实）",
+        } for q in (manual_quotes or [])]
+    manual_cost = manual_quote_cost_usd(manual_quotes or []) if manual_used else None
+    supplier_source = (
+        {"source": "用户录入（非爬取）", "confidence": "Medium", "is_demo": False,
+         "updated_at": sup_env.get("updated_at")}
+        if manual_used else
+        {"source": sup_env.get("source"), "confidence": sup_env.get("confidence"),
+         "is_demo": sup_env.get("is_demo"), "updated_at": sup_env.get("updated_at")}
+    )
+    note = (
+        "只带入能对应上的字段（供应商名称/报价/MOQ/质量参考）；交期、合规、箱规、安全天数、"
+        "库存、销量窗口、预算、观察日、SKU、单位成本在模块一不存在，须在模块二手动填写；"
+        "缺任一必填字段将按 9.2.3 遇阻即停，不自动补默认值。"
+    )
+    if manual_used:
+        note += " 本次优先使用用户手动录入的真实报价（非爬取）；成本参考取手动最低报价按当前 CNY 汇率折 USD。"
+
     return {
         "keyword": result.get("keyword", ""),
         "marketplace": result.get("marketplace", "US"),
         "suppliers": rows,
-        "cost_price_usd": profit_data.get("cost_price"),
+        "cost_price_usd": manual_cost if manual_cost is not None else profit_data.get("cost_price"),
         "selling_price_usd": profit_data.get("selling_price"),
-        "supplier_source": {
-            "source": sup_env.get("source"), "confidence": sup_env.get("confidence"),
-            "is_demo": sup_env.get("is_demo"), "updated_at": sup_env.get("updated_at"),
-        },
+        "supplier_source": supplier_source,
         "missing_fields": MISSING_FIELDS,
-        "note": (
-            "只带入能对应上的字段（供应商名称/报价/MOQ/质量参考）；交期、合规、箱规、安全天数、"
-            "库存、销量窗口、预算、观察日、SKU、单位成本在模块一不存在，须在模块二手动填写；"
-            "缺任一必填字段将按 9.2.3 遇阻即停，不自动补默认值。"
-        ),
+        "note": note,
     }
 
 

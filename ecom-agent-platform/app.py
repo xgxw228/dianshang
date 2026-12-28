@@ -28,8 +28,17 @@ from module1_research.cache import TTLCache
 from module1_research.common import money
 from module1_research.handoff import build_handoff_from_result, build_store_from_handoff
 from module1_research.intent import INTENT_LABELS, INTENTS, route
-from module1_research.pipeline import STAGE_DEFS
-from module1_research.tools import ResearchTools
+from module1_research.manual_quotes import (
+    manual_quote_cost_usd,
+    parse_manual_quotes_csv,
+    validate_manual_quote,
+)
+from module1_research.pipeline import STAGE_DEFS, apply_cost_override
+from module1_research.tools import (
+    ResearchTools,
+    annotate_competitor_flags,
+    competitor_flag_note,
+)
 from module2_supply import control_plane, rbac
 from module2_supply.control_plane import (
     APPROVERS,
@@ -59,7 +68,7 @@ from module2_supply.tracking import track_arrival
 from module3_finance import data as m3_data, service as m3_service
 from module3_finance.bridge import bridge_lines
 from module4_ads import data as m4_data, service as m4_service
-from module4_ads.boundary import approval_view as ads_approval_view
+from module4_ads.boundary import approval_view as ads_approval_view, execution_sheet_rows
 from module4_ads.experiment import demo_experiment
 from core.money import fmt_cents, to_cents
 
@@ -364,6 +373,7 @@ def _init_m1_state() -> None:
     for key in ("m1_last", "m1_handoff"):
         if key not in st.session_state:
             st.session_state[key] = None
+    st.session_state.setdefault("m1_manual_quotes", [])
 
 
 def _source_banner(env: dict[str, Any]) -> None:
@@ -414,6 +424,60 @@ def _brand_coverage_text(comps: list[dict[str, Any]]) -> str:
     unknown = sum(1 for c in comps if str(c.get("brand") or "").strip() in ("", "未知品牌"))
     return (f"品牌覆盖 {total - unknown}/{total}：未知品牌为搜索结果未提供、且不在品牌补抓样本内，未猜测填充；"
             "竞品按预估销量排序，品牌补抓按搜索排名等间隔抽样，两者排序口径不同。")
+
+
+def _render_manual_supplier_quotes(prefix: str) -> None:
+    """用户手动录入真实供应商报价（表单 / CSV），标注非爬取；供 handoff 优先使用。"""
+    quotes = st.session_state.setdefault("m1_manual_quotes", [])
+    flash = st.session_state.pop("m1_quote_flash", None)
+    if flash:
+        st.success(flash)
+    st.markdown("**用户录入的真实供应商报价（非爬取）**")
+    st.caption("1688 有反爬，本系统不处理、不绕过；询价得到的真实报价可在此用表单或 CSV 录入，"
+               "标注「用户录入（非爬取）」，送入供应链计划时优先于演示兜底。")
+    if quotes:
+        st.dataframe(pd.DataFrame(quotes), width="stretch", hide_index=True)
+        cost_usd = manual_quote_cost_usd(quotes)
+        low_price = min(float(q["price"]) for q in quotes)
+        st.caption(f"已录入 {len(quotes)} 条；最低单价 ¥{low_price:.2f}"
+                   + (f" ≈ ${cost_usd:.2f}/件（按当前 CNY 汇率）" if cost_usd else ""))
+        if st.button("清空手动报价", key=f"{prefix}_manual_clear"):
+            st.session_state["m1_manual_quotes"] = []
+            st.session_state["m1_quote_flash"] = "已清空手动报价（演示供应商结果不受影响）。"
+            st.rerun()
+    with st.expander("➕ 录入手动报价（表单或 CSV）", expanded=not quotes):
+        with st.form(f"{prefix}_manual_form"):
+            f1, f2, f3, f4 = st.columns(4)
+            name = f1.text_input("供应商名称", key=f"{prefix}_mq_name")
+            price = f2.number_input("单价（CNY）", min_value=0.01, value=50.0, step=1.0, key=f"{prefix}_mq_price")
+            moq = f3.number_input("MOQ（件）", min_value=1, value=10, step=1, key=f"{prefix}_mq_moq")
+            lead = f4.number_input("交期（天，0=不填）", min_value=0, value=0, step=1, key=f"{prefix}_mq_lead")
+            f5, f6 = st.columns(2)
+            url = f5.text_input("产品链接（可选）", key=f"{prefix}_mq_url")
+            platform = f6.text_input("平台", value="1688", key=f"{prefix}_mq_platform")
+            added = st.form_submit_button("保存这条真实报价", type="primary")
+        if added:
+            try:
+                q = validate_manual_quote({"name": name, "price": price, "min_order_qty": moq,
+                                           "lead_time_days": lead, "product_url": url, "platform": platform})
+                st.session_state["m1_manual_quotes"] = quotes + [q]
+                st.session_state["m1_quote_flash"] = f"已保存：{q['name']}（¥{q['price']}/件，用户录入）。"
+                st.rerun()
+            except ValueError as exc:
+                st.error(f"保存失败：{exc}")
+        up = st.file_uploader("或上传报价 CSV（列：name,price,moq,lead_time_days,url,platform）",
+                              type=["csv"], key=f"{prefix}_mq_csv")
+        if up is not None:
+            sig = f"{up.name}:{up.size}"
+            if st.session_state.get(f"{prefix}_mq_sig") != sig:
+                try:
+                    rows = parse_manual_quotes_csv(up.getvalue().decode("utf-8-sig"))
+                    st.session_state["m1_manual_quotes"] = quotes + rows
+                    st.session_state[f"{prefix}_mq_sig"] = sig
+                    st.session_state["m1_quote_flash"] = f"已从 CSV 导入 {len(rows)} 条手动报价（用户录入，非爬取）。"
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(f"CSV 导入失败：{exc}")
 
 
 def _render_pipeline(result: dict[str, Any]) -> None:
@@ -526,10 +590,20 @@ def _render_pipeline(result: dict[str, Any]) -> None:
         if comp_env and comp:
             st.markdown("##### 竞品明细（按预估销量降序）")
             _source_banner(comp_env)
-            df = pd.DataFrame(comp["competitors"])
+            comp_rows = comp["competitors"]
+            if comp_rows and "flags" not in comp_rows[0]:
+                annotate_competitor_flags(comp_rows)
+            df = pd.DataFrame(comp_rows)
             show_cols = [c for c in ["asin", "title", "price", "rating", "review_count", "bsr", "estimated_sales", "brand", "listing_quality_score"] if c in df.columns]
-            st.dataframe(df[show_cols], width="stretch", hide_index=True)
-            st.caption(_brand_coverage_text(comp["competitors"]))
+            disp = df[show_cols].copy()
+            disp["标注"] = ["；".join(c.get("flags") or []) for c in comp_rows]
+            st.dataframe(disp, width="stretch", hide_index=True)
+            st.caption(_brand_coverage_text(comp_rows))
+            flag_note = comp.get("flag_note") or competitor_flag_note({
+                "accessory_count": sum(1 for c in comp_rows if "疑似配件" in (c.get("flags") or [])),
+                "duplicate_variant_count": sum(1 for c in comp_rows if "同款变体" in (c.get("flags") or [])),
+            })
+            st.caption(flag_note)
         else:
             st.info("竞品分析阶段未完成。")
 
@@ -571,9 +645,17 @@ def _render_pipeline(result: dict[str, Any]) -> None:
     with tabs[3]:
         if pf_env and pf:
             _source_banner(pf_env)
+            cost_source = pf.get("cost_source") or "demo_supplier"
+            if cost_source == "user_input":
+                st.success(f"成本来源：用户输入（USD {pf['cost_price']:.2f}，非演示估算）；利润与综合分已按该成本重算。")
+            else:
+                st.warning(f"成本来源：演示货源估值（USD {pf['cost_price']:.2f}，非真实采购报价）。"
+                           "可在下方输入真实成本，重算利润与综合分。")
+            cost_desc = ("用户输入的采购成本（USD，非演示估算）" if cost_source == "user_input"
+                         else "演示货源最低报价 ÷ 7.2（默认估算，非真实报价）")
             items = [
                 {"项目": "售价", "金额(USD)": f"{pf['selling_price']:.2f}", "说明": "取 Top 竞品价格中位数"},
-                {"项目": "成本价", "金额(USD)": f"{pf['cost_price']:.2f}", "说明": "演示货源最低报价 ÷ 7.2（默认估算）"},
+                {"项目": "成本价", "金额(USD)": f"{pf['cost_price']:.2f}", "说明": cost_desc},
                 {"项目": "佣金", "金额(USD)": f"{pf['referral_fee']:.2f}", "说明": "max(0.30, 售价×15%)"},
                 {"项目": "FBA 配送费", "金额(USD)": f"{pf['fba_fulfillment']:.2f}", "说明": pf["fba_tier_label"]},
                 {"项目": "仓储费", "金额(USD)": f"{pf['storage_fee']:.2f}", "说明": "体积×0.87/立方英尺·月"},
@@ -585,6 +667,31 @@ def _render_pipeline(result: dict[str, Any]) -> None:
             ]
             st.dataframe(pd.DataFrame(items), width="stretch", hide_index=True)
             st.code(pf["formula"])
+            with st.form("m1_cost_form"):
+                fc1, fc2 = st.columns([1.2, 1.1])
+                new_cost = fc1.number_input(
+                    "成本价（USD，输入真实采购成本）", min_value=0.01,
+                    value=round(float(pf["cost_price"]), 2), step=0.5, format="%.2f",
+                    key="m1_cost_override_val",
+                )
+                cost_submitted = fc2.form_submit_button("按此成本重算利润与综合分", type="primary")
+            if cost_submitted:
+                try:
+                    _tools = ResearchTools(settings=get_settings(), online=False,
+                                           cache=st.session_state.get("m1_cache"))
+                    new_result = apply_cost_override(result, float(new_cost), tools=_tools)
+                    _out = st.session_state.get("m1_last")
+                    if isinstance(_out, dict) and _out.get("path") == "pipeline":
+                        _out["result"] = new_result
+                        st.session_state["m1_last"] = _out
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(f"重算失败：{exc}")
+            if st.session_state.get("m1_manual_quotes"):
+                _mc = manual_quote_cost_usd(st.session_state["m1_manual_quotes"])
+                if _mc:
+                    st.caption(f"提示：已录入手动报价，最低约 ${_mc:.2f}/件（按当前 CNY 汇率）；"
+                               "可填入上方成本价后点「按此成本重算利润与综合分」。")
         else:
             st.info("利润测算阶段未完成（可能已提前终止）。")
         if sp_env and sp:
@@ -598,6 +705,7 @@ def _render_pipeline(result: dict[str, Any]) -> None:
                 st.info("筛选后无匹配供应商。")
         else:
             st.info("供应商寻源阶段未完成。")
+        _render_manual_supplier_quotes("m1pipe")
 
     with tabs[4]:
         meta = result.get("report_meta", {})
@@ -610,12 +718,19 @@ def _render_pipeline(result: dict[str, Any]) -> None:
             st.json({s["key"]: (s.get("result") or {}).get("data") for s in result["stages"] if s.get("result")})
 
     st.divider()
-    if sp_env and sp and sp.get("suppliers"):
+    _manual_quotes_now = st.session_state.get("m1_manual_quotes") or []
+    if (sp_env and sp and sp.get("suppliers")) or _manual_quotes_now:
         if st.button("📦 送入供应链计划（只带能对应上的字段）", type="primary"):
-            st.session_state["m1_handoff"] = build_handoff_from_result(result)
-            st.success("已把供应商（名称 / 报价 / MOQ / 质量参考）与成本参考送到「供应链计划」模块。"
-                       "请从左侧菜单进入「供应链计划」并补齐交期、合规、箱规、安全天数、库存、销量、预算、观察日、SKU 等字段"
-                       "（模块一没有这些字段，缺任一必填项会遇阻即停）。")
+            st.session_state["m1_handoff"] = build_handoff_from_result(
+                result, manual_quotes=_manual_quotes_now or None)
+            if _manual_quotes_now:
+                st.success(f"已把用户录入的 {len(_manual_quotes_now)} 条真实报价（优先于演示兜底）与成本参考"
+                           "送到「供应链计划」模块。请从左侧菜单进入「供应链计划」并补齐交期、合规、箱规、"
+                           "安全天数、库存、销量、预算、观察日、SKU 等字段（模块一没有这些字段，缺任一必填项会遇阻即停）。")
+            else:
+                st.success("已把供应商（名称 / 报价 / MOQ / 质量参考）与成本参考送到「供应链计划」模块。"
+                           "请从左侧菜单进入「供应链计划」并补齐交期、合规、箱规、安全天数、库存、销量、预算、观察日、SKU 等字段"
+                           "（模块一没有这些字段，缺任一必填项会遇阻即停）。")
 
 
 # ---------- 单工具结果渲染 ----------
@@ -670,10 +785,19 @@ def _render_tool(intent: str, env: dict[str, Any]) -> None:
             c[0].metric("竞品数量", d["competitor_count"])
             c[1].metric("价格区间", f"{money(d['price_range'][0], _ccy)}–{money(d['price_range'][1], _ccy)}" if d.get("price_range") else "—")
             c[2].metric("平均评分", d.get("avg_rating"))
+            if comps and "flags" not in comps[0]:
+                annotate_competitor_flags(comps)
             df = pd.DataFrame(comps)
-            st.dataframe(df, width="stretch", hide_index=True,
+            disp = df.drop(columns=["flags"], errors="ignore").copy()
+            disp["标注"] = ["；".join(c.get("flags") or []) for c in comps]
+            st.dataframe(disp, width="stretch", hide_index=True,
                          column_config={"product_url": st.column_config.LinkColumn("链接")})
             st.caption(_brand_coverage_text(comps))
+            flag_summary = {
+                "accessory_count": sum(1 for c in comps if "疑似配件" in (c.get("flags") or [])),
+                "duplicate_variant_count": sum(1 for c in comps if "同款变体" in (c.get("flags") or [])),
+            }
+            st.caption(d.get("flag_note") or competitor_flag_note(flag_summary))
             prices = [x["price"] for x in comps if x.get("price") is not None]
             if prices:
                 st.plotly_chart(px.histogram(x=prices, nbins=8, labels={"x": f"价格({_ccy})"}, title="竞品价格分布"), width="stretch")
@@ -711,6 +835,8 @@ def _render_tool(intent: str, env: dict[str, Any]) -> None:
                 ("仓储费", d["storage_fee"]), ("头程运费", d["freight"]), ("关税", d["import_duty"])]
         st.dataframe(pd.DataFrame(rows, columns=["费用项", "金额(USD)"]), hide_index=True, width="stretch")
         st.code(d["formula"])
+        if d.get("cost_source") or d.get("cost_basis"):
+            st.caption(f"成本来源：{d.get('cost_basis') or d.get('cost_source')}")
     elif intent == "supplier_sourcing":
         if d.get("suppliers"):
             df = pd.DataFrame(d["suppliers"])
@@ -719,6 +845,7 @@ def _render_tool(intent: str, env: dict[str, Any]) -> None:
             st.caption(f"报价区间 {d.get('price_range')}（{d.get('currency')}）｜共 {d.get('count')} 家｜价格升序")
         else:
             st.info("筛选后无匹配供应商。")
+        _render_manual_supplier_quotes("m1tool")
     elif intent == "overall_score":
         c = st.columns(3)
         c[0].metric("综合得分", d["overall_score"])
@@ -2071,6 +2198,8 @@ def render_module4(sub: str = "m4_metrics") -> None:
                 "需审批人": "、".join(a["required_approvers"]),
                 "已批准": "、".join(a["approved_by"]) or "—",
                 "拒绝人": a.get("rejected_by") or "—",
+                "执行人": (a.get("execution") or {}).get("operator", "—"),
+                "执行时间": (a.get("execution") or {}).get("confirmed_at", "—"),
             } for a in ap["approvals"]]), hide_index=True, width="stretch")
             for a in ap["approvals"]:
                 if a["state"] == "PENDING":
@@ -2093,15 +2222,39 @@ def render_module4(sub: str = "m4_metrics") -> None:
                                 st.rerun()
                 elif a["state"] == "APPROVED":
                     with st.expander(f"已批准待人工执行：{a['approval_id']}（本系统不执行外部广告修改）"):
+                        ec1, ec2 = st.columns(2)
+                        exec_operator = ec1.text_input(
+                            "执行人", value="广告运营", key=f"m4_exec_operator_{a['approval_id']}")
+                        exec_note = ec2.text_input(
+                            "执行备注（广告后台操作说明）", value="", key=f"m4_exec_note_{a['approval_id']}")
                         if st.button("确认已在广告后台人工执行", key=f"m4_confirm_{a['approval_id']}"):
                             try:
-                                center.confirm_manual_executed(a["approval_id"], role=role)
+                                center.confirm_manual_executed(
+                                    a["approval_id"], role=role, note=exec_note, operator=exec_operator)
                             except (PermissionDenied, IllegalTransition) as exc:
                                 st.error(str(exc))
                             else:
                                 st.rerun()
         else:
             st.caption("还没有广告审批单：生成实验建议单后点「提交审批」。")
+        _sheet_rows = execution_sheet_rows(store, center)
+        if _sheet_rows:
+            _sheet_df = pd.DataFrame(_sheet_rows)
+            st.markdown("**人工执行单导出（只导出文件，不调用外部广告接口）**")
+            st.caption(f"共 {len(_sheet_df)} 条审批单（含状态/执行人/执行时间列）；运营照单在广告后台执行后，"
+                       "回来点「确认已在广告后台人工执行」回填。导出动作记入动作账本。")
+            ec1, ec2 = st.columns(2)
+            if ec1.download_button(
+                "⬇️ 导出执行单 CSV", data=_sheet_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="广告人工执行单.csv", mime="text/csv", key="m4_export_csv",
+            ):
+                center.log_execution_sheet_export([r["审批单"] for r in _sheet_rows], format="csv")
+            if ec2.download_button(
+                "⬇️ 导出执行单 JSON",
+                data=_sheet_df.to_json(orient="records", force_ascii=False, indent=2).encode("utf-8"),
+                file_name="广告人工执行单.json", mime="application/json", key="m4_export_json",
+            ):
+                center.log_execution_sheet_export([r["审批单"] for r in _sheet_rows], format="json")
         if ap["ledger"]:
             with st.expander(f"广告动作账本（{len(ap['ledger'])} 条）"):
                 st.dataframe(pd.DataFrame(ap["ledger"]).rename(columns={

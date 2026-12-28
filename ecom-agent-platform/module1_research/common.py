@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from typing import Any, Optional
 
@@ -34,11 +35,47 @@ FX_TO_USD: dict[str, float] = {
 FX_TO_USD_NOTE = "静态近似汇率（教学口径，非实时汇率）"
 
 
-def to_usd(amount: Any, currency: str = "USD") -> Optional[float]:
-    """把某币种金额按静态近似汇率换成 USD；amount 为 None 或币种不在表里返回 None（不猜）。"""
+def fx_rate_overrides() -> tuple[dict[str, float], str]:
+    """读取环境变量 FX_RATES（如 "GBP=0.81,EUR=0.95"）与 FX_RATES_DATE；非法项忽略。"""
+    raw = (os.environ.get("FX_RATES") or "").strip()
+    date_str = (os.environ.get("FX_RATES_DATE") or "").strip()
+    overrides: dict[str, float] = {}
+    for part in raw.replace(";", ",").split(","):
+        if "=" not in part:
+            continue
+        cur, val = part.split("=", 1)
+        cur = cur.strip().upper()
+        try:
+            rate = float(val.strip())
+        except ValueError:
+            continue
+        if cur and rate > 0:
+            overrides[cur] = rate
+    return overrides, date_str
+
+
+def fx_table() -> dict[str, float]:
+    """当前生效的汇率表：内置静态表 + FX_RATES 覆盖项（只覆盖给出的币种）。"""
+    table = dict(FX_TO_USD)
+    table.update(fx_rate_overrides()[0])
+    return table
+
+
+def fx_source_label(currency: str = "USD") -> str:
+    """某币种当前汇率口径说明：配置汇率带生效日期，否则静态近似。"""
+    cur = (currency or "USD").upper()
+    overrides, date_str = fx_rate_overrides()
+    if cur in overrides:
+        return f"配置汇率 FX_RATES（生效日期 {date_str or '未填写'}）"
+    return FX_TO_USD_NOTE
+
+
+def to_usd(amount: Any, currency: str = "USD", table: Optional[dict[str, float]] = None) -> Optional[float]:
+    """把某币种金额按当前汇率表换成 USD；amount 为 None 或币种不在表里返回 None（不猜）。"""
     if amount is None:
         return None
-    rate = FX_TO_USD.get((currency or "USD").upper())
+    rates = fx_table() if table is None else table
+    rate = rates.get((currency or "USD").upper())
     if not rate:
         return None
     try:

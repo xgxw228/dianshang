@@ -86,6 +86,7 @@ class AppSmokeTest(unittest.TestCase):
         receipts = [s.value for s in at.success if "提交回执" in s.value]
         self.assertEqual(len(receipts), 1, [s.value for s in at.success])
         self.assertIn("提交回执（提交时状态 PENDING）", receipts[0])
+        self.assertEqual(len(at.get("download_button")), 2)
 
         _btn(at, prefix="m4_approve_").click().run()
         self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
@@ -116,6 +117,46 @@ class AppSmokeTest(unittest.TestCase):
                         [i.value for i in at.info])
         self.assertFalse(any("审批未完成时" in w.value for w in at.warning),
                          [w.value for w in at.warning])
+
+    def test_module1_cost_override_and_manual_quote_ui(self) -> None:
+        """模块一：演示成本有标记；输入成本可重算利润/综合分；手动报价可保存并在页面展示。"""
+        from module1_research.pipeline import pipeline_stage_map, run_pipeline
+        from module1_research.tools import ResearchTools
+
+        res = run_pipeline("宠物饮水机", "US", tools=ResearchTools(online=False), use_llm_report=False)
+        out = {"path": "pipeline", "intent": "full_pipeline", "intent_label": "全流程调研",
+               "keyword": "宠物饮水机", "marketplace": "US", "recognition": {"method": "rule"}, "result": res}
+        at = self._new_app()
+        at.session_state["m1_last"] = out
+        at.run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        self.assertTrue(any("成本来源：演示货源估值" in w.value for w in at.warning),
+                        [w.value for w in at.warning])
+        self.assertTrue(any("用户录入的真实供应商报价" in m.value for m in at.markdown))
+
+        cost_input = [x for x in at.number_input if getattr(x, "key", None) == "m1_cost_override_val"][0]
+        cost_input.set_value(18.5)
+        _btn(at, label="按此成本重算利润与综合分").click().run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        self.assertTrue(any("成本来源：用户输入" in s.value for s in at.success),
+                        [s.value for s in at.success])
+        new_res = at.session_state["m1_last"]["result"]
+        prof = pipeline_stage_map(new_res)["profit_calculation"]["result"]["data"]
+        self.assertEqual(prof["cost_price"], 18.5)
+        self.assertEqual(prof["cost_source"], "user_input")
+
+        for x in at.text_input:
+            if getattr(x, "key", None) == "m1pipe_mq_name":
+                x.set_value("测试报价厂")
+        for x in at.number_input:
+            if getattr(x, "key", None) == "m1pipe_mq_price":
+                x.set_value(36.0)
+        _btn(at, label="保存这条真实报价").click().run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        self.assertTrue(any("已保存" in s.value for s in at.success), [s.value for s in at.success])
+        quotes = at.session_state["m1_manual_quotes"]
+        self.assertEqual(len(quotes), 1)
+        self.assertEqual(quotes[0]["source"], "用户录入（非爬取）")
 
     def test_cr5_and_brand_coverage_texts(self) -> None:
         """口径文案：未知品牌时 CR5 标估计值；竞品表标出品牌覆盖 N/10。"""

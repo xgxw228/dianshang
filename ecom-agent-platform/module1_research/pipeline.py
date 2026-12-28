@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import copy
 import statistics
 import time
 from datetime import datetime
@@ -19,7 +20,16 @@ from typing import Any, Callable, Optional
 from core.llm import LLMClient
 from core.settings import get_settings
 from module1_research import report as report_mod
-from module1_research.common import DEMO_TAG, FX_TO_USD, FX_TO_USD_NOTE, MARKETPLACES, money, now_iso, to_usd
+from module1_research.common import (
+    DEMO_TAG,
+    MARKETPLACES,
+    fx_rate_overrides,
+    fx_source_label,
+    fx_table,
+    money,
+    now_iso,
+    to_usd,
+)
 from module1_research.scoring import derive_dimension_scores
 from module1_research.tools import ResearchTools
 
@@ -85,10 +95,12 @@ def _summary(stage_key: str, env: dict[str, Any]) -> str:
         src = str(fx.get("source_currency") or "USD").upper()
         extra = ""
         if src != "USD" and fx.get("selling_price_usd") is not None:
-            extra = f"（售价由 {src} 中位 {fx.get('source_median')} 按 1 USD={FX_TO_USD.get(src):g} {src} 换算）"
+            extra = (f"（售价由 {src} 中位 {fx.get('source_median')} 按 1 USD={fx.get('rate'):g} {src} "
+                     f"换算，{fx.get('rate_note') or fx_source_label(src)}）")
         elif src != "USD":
-            extra = f"（{src} 无静态汇率，未换算，售价回退默认值）"
-        return (f"{prefix}售价 ${d['selling_price']}，成本 ${d['cost_price']}，净利润 ${d['net_profit']}，"
+            extra = f"（{src} 不在汇率表，未换算，售价回退默认值）"
+        cost_tag = "（用户输入成本）" if d.get("cost_source") == "user_input" else "（演示成本估值）"
+        return (f"{prefix}售价 ${d['selling_price']}，成本 ${d['cost_price']}{cost_tag}，净利润 ${d['net_profit']}，"
                 f"利润率 {d['profit_margin']}%{extra}")
     if stage_key == "supplier_sourcing":
         if not d.get("suppliers"):
@@ -223,25 +235,28 @@ def run_pipeline(
             comps = comp_data.get("competitors") or []
             comp_ccy = str(comp_data.get("currency") or "USD").upper()
             # 只取与竞品主导币种一致的价格（混合币种不混算）；费率表是 USD 口径，
-            # 非 USD 站点按静态近似汇率换算后再代入，不把站点币种数字当 USD 用。
+            # 非 USD 站点按汇率表（内置静态 + FX_RATES 覆盖）换算后再代入，不把站点币种数字当 USD 用。
+            rates = fx_table()
+            overrides, rates_date = fx_rate_overrides()
             prices = [float(c["price"]) for c in comps
                       if c.get("price") is not None and str(c.get("currency") or "USD").upper() == comp_ccy]
             local_median = round(statistics.median(prices), 2) if prices else None
-            selling_usd = to_usd(local_median, comp_ccy) if local_median is not None else None
+            selling_usd = to_usd(local_median, comp_ccy, table=rates) if local_median is not None else None
             fx_note = ""
             if selling_usd is None:
                 selling_price = DEFAULT_PROFIT_INPUTS["default_selling_price"]
                 if local_median is not None:
-                    fx_note = (f"竞品中位价 {money(local_median, comp_ccy)} 的币种 {comp_ccy} 不在静态汇率表里，"
-                               f"未换算，售价回退默认 ${selling_price}（USD 口径）。")
+                    fx_note = (f"竞品中位价 {money(local_median, comp_ccy)} 的币种 {comp_ccy} 不在静态汇率表里"
+                               f"（FX_RATES 也未配置），未换算，售价回退默认 ${selling_price}（USD 口径）。")
             else:
                 selling_price = selling_usd
                 if comp_ccy != "USD":
-                    fx_note = (f"竞品中位价 {money(local_median, comp_ccy)} 按 1 USD = {FX_TO_USD[comp_ccy]:g} {comp_ccy} "
-                               f"换算为 ${selling_usd} 后代入利润测算（{FX_TO_USD_NOTE}）。")
+                    fx_note = (f"竞品中位价 {money(local_median, comp_ccy)} 按 1 USD = {rates[comp_ccy]:g} {comp_ccy} "
+                               f"换算为 ${selling_usd} 后代入利润测算（{fx_source_label(comp_ccy)}）。")
+            cost_price = tools.default_cost_usd(keyword)
             env = tools.profit_calculation(
                 selling_price=selling_price,
-                cost_price=tools.default_cost_usd(keyword),
+                cost_price=cost_price,
                 weight_lb=DEFAULT_PROFIT_INPUTS["weight_lb"],
                 dims_in=DEFAULT_PROFIT_INPUTS["dims_in"],
                 category=keyword,
@@ -251,12 +266,17 @@ def run_pipeline(
             env["data"]["fx"] = {
                 "source_currency": comp_ccy,
                 "source_median": local_median,
-                "rate": FX_TO_USD.get(comp_ccy),
+                "rate": rates.get(comp_ccy),
+                "rate_source": "override" if comp_ccy in overrides else "static",
+                "rate_note": fx_source_label(comp_ccy),
+                "rates_date": rates_date,
                 "selling_price_usd": selling_usd,
                 "note": fx_note,
             }
-            if fx_note:
-                env["note"] = ((env.get("note") or "") + " " + fx_note).strip()
+            env["data"]["cost_source"] = "demo_supplier"
+            env["data"]["cost_basis"] = "演示货源最低报价 ÷ 7.2 默认估算（非真实报价）"
+            extra_note = "成本价为演示货源估算（非真实报价）；可在结果页输入真实成本重算利润与综合分。"
+            env["note"] = ((env.get("note") or "") + " " + extra_note + (" " + fx_note if fx_note else "")).strip()
             return env
         st = run_stage(6, _profit)
         if st and st["status"] == "completed":
@@ -335,6 +355,79 @@ def run_pipeline(
             "generated_at": report["generated_at"],
         },
     }
+
+
+def apply_cost_override(
+    result: dict[str, Any], cost_price: Any, *, tools: Optional[ResearchTools] = None,
+) -> dict[str, Any]:
+    """结果页按用户输入的成本价重算利润与综合分（确定性公式、不联网、不调 LLM）。
+
+    - 只覆盖利润阶段的成本价；保留原售价与汇率口径；
+    - 综合评分阶段已完成时同步重算（利润维度得分变化）；
+    - 报告用确定性模板重写，避免报告仍显示旧成本（meta 里注明重算原因）；
+    - 原流程若在利润阶段提前终止（后续阶段被跳过），只更新利润，不补跑供应商/评分。
+    """
+    try:
+        cost = float(cost_price)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("成本价必须是数字") from exc
+    if cost <= 0:
+        raise ValueError("成本价必须大于 0")
+    stages = pipeline_stage_map(result)
+    p_stage = stages.get("profit_calculation")
+    if not p_stage or p_stage.get("status") != "completed" or not (p_stage.get("result") or {}).get("data"):
+        raise ValueError("利润测算未完成，无法按成本价重算")
+    tools = tools or ResearchTools(settings=get_settings(), online=False)
+    res = copy.deepcopy(result)
+    stages = pipeline_stage_map(res)
+    p_stage = stages["profit_calculation"]
+    old_data = p_stage["result"]["data"]
+    env = tools.profit_calculation(
+        selling_price=float(old_data["selling_price"]), cost_price=cost,
+        weight_lb=DEFAULT_PROFIT_INPUTS["weight_lb"], dims_in=DEFAULT_PROFIT_INPUTS["dims_in"],
+        category=res.get("keyword", ""), marketplace=res.get("marketplace", "US"), refresh=False,
+    )
+    env["data"]["fx"] = copy.deepcopy(old_data.get("fx") or {})
+    env["data"]["cost_source"] = "user_input"
+    env["data"]["cost_basis"] = "用户输入的采购成本（USD，非演示估算）"
+    env["note"] = ((env.get("note") or "")
+                   + " 成本价为用户输入覆盖，利润与综合分已按该成本重算（确定性公式，未调用 LLM）。").strip()
+    p_stage["result"] = env
+    p_stage["summary"] = _summary("profit_calculation", env)
+
+    state = {k: ((s.get("result") or {}).get("data") if s.get("status") == "completed" else None)
+             for k, s in stages.items()}
+    state["profit_calculation"] = env["data"]
+    score_stage = stages.get("overall_score")
+    if score_stage and score_stage.get("status") == "completed" and (score_stage.get("result") or {}).get("data"):
+        ds = derive_dimension_scores(
+            overview=state.get("market_overview"), trend=state.get("trend_analysis"),
+            competitors=state.get("competitor_analysis"), profit=state.get("profit_calculation"),
+            suppliers=state.get("supplier_sourcing"),
+            target_margin=float(res.get("target_profit_margin", 25.0)),
+        )
+        s_env = tools.overall_score(
+            keyword=res.get("keyword", ""), need_score=ds["demand"]["score"],
+            trend_score=ds["trend"]["score"], competition_score=ds["competition"]["score"],
+            profit_score=ds["profit"]["score"], supply_score=ds["supply"]["score"], refresh=False,
+        )
+        s_env["data"]["dimension_evidence"] = {
+            dim: {"evidence": v["evidence"], "missing": v["missing"]} for dim, v in ds.items()
+        }
+        missing = [k for k, v in ds.items() if v["missing"]]
+        if missing:
+            s_env["note"] = (s_env.get("note") or "") + f" 以下维度缺少数据，按中性 50 分计入：{missing}。"
+        score_stage["result"] = s_env
+        score_stage["summary"] = _summary("overall_score", s_env)
+        res["score"] = s_env["data"]
+
+    ctx = {k: res.get(k) for k in ("keyword", "marketplace", "stages", "terminated",
+                                    "terminate_reason", "terminate_message", "started_at")}
+    ctx["target_profit_margin"] = float(res.get("target_profit_margin", 25.0))
+    res["report"] = report_mod.build_template_report(ctx)
+    res["report_meta"] = {"generated_by": "template", "fallback_reason": "成本价被用户输入覆盖后按模板重算",
+                          "generated_at": now_iso()}
+    return res
 
 
 def pipeline_stage_map(result: dict[str, Any]) -> dict[str, dict[str, Any]]:

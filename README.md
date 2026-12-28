@@ -364,6 +364,8 @@ cp .env.example .env
 | `ERP_TIMEOUT_SECONDS` | `20` | ERP 请求超时（秒） |
 | `ERP_VERIFY_TLS` | `false` | 是否校验 ERP TLS 证书 |
 | `ERP_SNAPSHOT_TTL_SECONDS` | `300` | ERP 快照有效期（秒） |
+| `FX_RATES` | 空 | 手动覆盖非 USD 到 USD 汇率，格式 `GBP=0.81,EUR=0.95`（1 USD 兑该币种数量）；不填用内置静态近似表 |
+| `FX_RATES_DATE` | 空 | 配置汇率生效日期（页面/报告标注用，如 `2026-12-28`） |
 
 默认结果缓存和品牌缓存存放在用户缓存目录（Windows 为 `%LOCALAPPDATA%\ecom-agent-platform\`），不写入项目目录。
 

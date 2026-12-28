@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import statistics
 import threading
 import time
@@ -43,6 +44,62 @@ from module1_research.scoring import compute_overall, listing_quality_score
 
 DIRECTION_LABELS = {"up": "上升", "stable": "稳定", "down": "下行"}
 NEW_PRODUCT_REVIEW_THRESHOLD = 100  # 评论数 < 100 视为新品（演示口径）
+
+ACCESSORY_FLAG = "疑似配件"
+VARIANT_FLAG = "同款变体"
+_ACCESSORY_RE = re.compile(
+    r"\b(replacement|refill|refills|spare|accessor(?:y|ies)|parts?|cartridge|cartridges)\b", re.I)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+
+
+def _norm_comp_title(title: Any) -> str:
+    return _NON_ALNUM_RE.sub(" ", str(title or "").lower()).strip()
+
+
+def annotate_competitor_flags(comps: list[dict[str, Any]]) -> dict[str, int]:
+    """给竞品标「疑似配件 / 同款变体」——只加 flags 字段，不删除、不改变任何统计口径。
+
+    - 疑似配件：标题含 replacement / refill / spare / accessory / parts / cartridge 等强信号词
+      （单独的 filter 不标，避免把「饮水机带滤芯」主机误判为配件）；
+    - 同款变体：同品牌（未知品牌不参与）+ 归一化标题相同 + 同价 + 同评分，至少 2 条。
+    """
+    for c in comps:
+        c["flags"] = []
+    for c in comps:
+        if _ACCESSORY_RE.search(str(c.get("title") or "")):
+            c["flags"].append(ACCESSORY_FLAG)
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for c in comps:
+        brand = str(c.get("brand") or "").strip().lower()
+        if not brand or brand in ("未知品牌", "unknown", "unknown brand"):
+            continue
+        norm = _norm_comp_title(c.get("title"))
+        if not norm:
+            continue
+        key = (brand, norm, c.get("price"), c.get("rating"))
+        groups.setdefault(key, []).append(c)
+    for group in groups.values():
+        if len(group) > 1:
+            for c in group:
+                if VARIANT_FLAG not in c["flags"]:
+                    c["flags"].append(VARIANT_FLAG)
+    return {
+        "accessory_count": sum(1 for c in comps if ACCESSORY_FLAG in c["flags"]),
+        "duplicate_variant_count": sum(1 for c in comps if VARIANT_FLAG in c["flags"]),
+    }
+
+
+def competitor_flag_note(summary: dict[str, int]) -> str:
+    a = int(summary.get("accessory_count") or 0)
+    d = int(summary.get("duplicate_variant_count") or 0)
+    if not a and not d:
+        return "标注：未发现疑似配件或同款变体重复。"
+    parts = []
+    if a:
+        parts.append(f"疑似配件 {a} 条")
+    if d:
+        parts.append(f"同款变体 {d} 条（重复 listing）")
+    return f"标注：{'、'.join(parts)}（仅标注，不删除、不改变竞品数量/价格区间/均价等统计）。"
 DEMO_CACHE_TTL_SECONDS = 60.0  # 抓取失败回落演示数据的缓存时长（内存）：短线，让下次能立刻重试真抓
 DEMO_DISK_TTL_SECONDS = 600.0  # 演示兜底结果落盘时长（跨进程 10 分钟）：避免重启后反复卡在同一失败源（如评论页 27s 超时）
 BRAND_FETCH_WORKERS = 6  # 详情页补品牌并发数（实测 24 个商品 4 线程 20.6s → 6 线程 16.0s，24/24 成功、未触发验证页）
@@ -799,6 +856,7 @@ class ResearchTools:
             comp_ccy = max(ccy_counts, key=lambda x: (ccy_counts[x], x == "USD")) if ccy_counts else "USD"
             valid_prices = [c["price"] for c in top if c["price"] is not None and str(c.get("currency") or "USD").upper() == comp_ccy]
             valid_ratings = [c["rating"] for c in top if c["rating"] is not None]
+            flag_summary = annotate_competitor_flags(top)
             data = {
                 "keyword": keyword,
                 "marketplace": marketplace,
@@ -809,6 +867,8 @@ class ResearchTools:
                 "price_range": [round(min(valid_prices), 2), round(max(valid_prices), 2)] if valid_prices else None,
                 "avg_rating": round(statistics.fmean(valid_ratings), 2) if valid_ratings else None,
                 "total_matched": len(comps),
+                "flag_summary": flag_summary,
+                "flag_note": competitor_flag_note(flag_summary),
             }
             note = base["note"] + " 竞品按预估销量降序取前 N；Listing 质量分满分 100（标题/五点/媒体/评分加权）。"
             if asins and not top:
