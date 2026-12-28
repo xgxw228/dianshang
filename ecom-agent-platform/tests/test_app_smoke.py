@@ -1,0 +1,147 @@
+"""界面冒烟测试（Streamlit AppTest，离线、隔离缓存路径，不联网）。
+
+覆盖两类「后端状态正确但页面反馈不对」的回归点：
+1. 模块二写入 ERP：st.rerun() 后成功提示仍在（一次性，不重复显示），回执指标同时可见；
+2. 模块四提交回执：文案标明「提交时状态」，审批/执行推进后快照不回写，审批单状态实时刷新；
+3. 模块二端到端检查点横幅：标题随审批状态变化（PENDING 写等待审批，APPROVED 写等待恢复）；
+4. CR5 估计口径与竞品品牌覆盖的页面文案（纯函数，不改变既有计算）。
+
+运行：python -X utf8 -m unittest discover -s tests -q
+"""
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from streamlit.testing.v1 import AppTest
+
+APP_PATH = str(Path(__file__).resolve().parents[1] / "app.py")
+ENV_KEYS = ("RESULT_CACHE_PATH", "CRAWLER_BRAND_CACHE")
+
+
+def _btn(at: AppTest, *, key: str | None = None, label: str | None = None, prefix: str | None = None):
+    """按 key / label / key 前缀找页面上的按钮，找不到直接失败（避免静默漏测）。"""
+    for b in at.button:
+        if key is not None and getattr(b, "key", None) == key:
+            return b
+        if label is not None and b.label == label:
+            return b
+        if prefix is not None and str(getattr(b, "key", "") or "").startswith(prefix):
+            return b
+    raise AssertionError(
+        f"button not found: key={key!r} label={label!r} prefix={prefix!r}; "
+        f"have={[(getattr(b, 'key', None), b.label) for b in at.button]}"
+    )
+
+
+class AppSmokeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_env = {k: os.environ.get(k) for k in ENV_KEYS}
+        os.environ["RESULT_CACHE_PATH"] = os.path.join(self._tmp.name, "result_cache.json")
+        os.environ["CRAWLER_BRAND_CACHE"] = os.path.join(self._tmp.name, "brand_cache.json")
+
+    def tearDown(self) -> None:
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def _new_app(self) -> AppTest:
+        at = AppTest.from_file(APP_PATH, default_timeout=30)
+        at.run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        return at
+
+    def test_erp_write_success_message_survives_rerun(self) -> None:
+        """写入 ERP 后：success 提示在 rerun 之后仍然显示一次，回执指标可见。"""
+        at = self._new_app()
+        _btn(at, key="nav_m2_replenish").click().run()
+        _btn(at, label="计算补货量").click().run()
+        self.assertTrue(any("补货建议：240" in s.value for s in at.success))
+        _btn(at, key="nav_m2_purchase").click().run()
+        _btn(at, label="创建采购单并提交审批").click().run()
+        _btn(at, prefix="m2_approve_").click().run()
+        _btn(at, key="nav_m2_erp").click().run()
+        _btn(at, prefix="m2_erp_write_").click().run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        self.assertTrue(any("ERP 已受理" in s.value for s in at.success),
+                        [s.value for s in at.success])
+        self.assertTrue(any(m.label == "ERP 回执 PO 号" for m in at.metric))
+        # 一次性提示：再运行一次不再重复显示
+        at.run()
+        self.assertFalse(any("ERP 已受理" in s.value for s in at.success),
+                         [s.value for s in at.success])
+
+    def test_m4_receipt_is_submit_time_snapshot_while_approval_advances(self) -> None:
+        """模块四：回执标明提交时状态；批准/执行后审批单前进，回执快照不变。"""
+        at = self._new_app()
+        _btn(at, key="nav_m4_experiment").click().run()
+        _btn(at, key="m4_submit_btn").click().run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        receipts = [s.value for s in at.success if "提交回执" in s.value]
+        self.assertEqual(len(receipts), 1, [s.value for s in at.success])
+        self.assertIn("提交回执（提交时状态 PENDING）", receipts[0])
+
+        _btn(at, prefix="m4_approve_").click().run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        self.assertTrue(any("提交回执（提交时状态 PENDING）" in s.value for s in at.success),
+                        [s.value for s in at.success])
+        self.assertTrue(any(str(getattr(b, "key", "") or "").startswith("m4_confirm_")
+                            for b in at.button))
+
+        _btn(at, prefix="m4_confirm_").click().run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        self.assertTrue(any("提交回执（提交时状态 PENDING）" in s.value for s in at.success))
+        self.assertFalse(any(str(getattr(b, "key", "") or "").startswith("m4_confirm_")
+                             for b in at.button))
+
+    def test_e2e_checkpoint_banner_follows_approval_state(self) -> None:
+        """端到端检查点横幅：PENDING 写等待审批，APPROVED 改说已通过等待恢复。"""
+        at = self._new_app()
+        _btn(at, key="nav_m2_replenish").click().run()
+        _btn(at, label="计算补货量").click().run()
+        _btn(at, key="nav_m2_e2e").click().run()
+        _btn(at, key="m2_run_btn").click().run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        self.assertTrue(any("检查点：等待审批" in w.value for w in at.warning),
+                        [w.value for w in at.warning])
+        _btn(at, prefix="m2_r_approve_").click().run()
+        self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
+        self.assertTrue(any("审批已通过，等待从检查点恢复" in i.value for i in at.info),
+                        [i.value for i in at.info])
+        self.assertFalse(any("审批未完成时" in w.value for w in at.warning),
+                         [w.value for w in at.warning])
+
+    def test_cr5_and_brand_coverage_texts(self) -> None:
+        """口径文案：未知品牌时 CR5 标估计值；竞品表标出品牌覆盖 N/10。"""
+        import app as app_module
+
+        ov = {
+            "total_product_count": 48,
+            "brand_unknown_count": 24,
+            "brand_concentration_note": "CR5：Top5 品牌评论数 ÷ 有品牌商品评论数；已取品牌 24/48 个商品；"
+                                        "另有 24 个商品未提供品牌，未计入",
+        }
+        text = app_module._cr5_scope_text(ov)
+        self.assertIn("估计值", text)
+        self.assertIn("24/48", text)
+        self.assertIn("未计入", text)
+        full = app_module._cr5_scope_text(
+            {"total_product_count": 48, "brand_unknown_count": 0, "brand_concentration_note": "CR5：示例"})
+        self.assertEqual(full, "品牌集中度 CR5 口径：CR5：示例")
+
+        comps = [{"brand": "Veken"}] * 8 + [{"brand": "未知品牌"}, {"brand": ""}]
+        cover = app_module._brand_coverage_text(comps)
+        self.assertIn("品牌覆盖 8/10", cover)
+        self.assertIn("等间隔抽样", cover)
+        self.assertIn("品牌覆盖 10/10",
+                      app_module._brand_coverage_text([{"brand": "Veken"}] * 10))
+
+
+if __name__ == "__main__":
+    unittest.main()

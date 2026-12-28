@@ -397,6 +397,25 @@ def _stage_data(result: dict[str, Any], key: str) -> tuple[dict[str, Any] | None
     return None, None
 
 
+def _cr5_scope_text(ov: dict[str, Any]) -> str:
+    """市场概览品牌集中度的页面口径文案（有未知品牌时明确标为估计值，不改变计算口径）。"""
+    note = str(ov.get("brand_concentration_note") or "").strip()
+    total = int(ov.get("total_product_count") or 0)
+    unknown = int(ov.get("brand_unknown_count") or 0)
+    if unknown and total:
+        return (f"品牌集中度 CR5 为估计值（基于有品牌的 {total - unknown}/{total} 个商品计算，"
+                f"其余 {unknown} 个未计入）：{note}")
+    return f"品牌集中度 CR5 口径：{note}" if note else ""
+
+
+def _brand_coverage_text(comps: list[dict[str, Any]]) -> str:
+    """竞品表品牌覆盖说明（不改变抽样，只标明覆盖数与两套排序口径差异）。"""
+    total = len(comps)
+    unknown = sum(1 for c in comps if str(c.get("brand") or "").strip() in ("", "未知品牌"))
+    return (f"品牌覆盖 {total - unknown}/{total}：未知品牌为搜索结果未提供、且不在品牌补抓样本内，未猜测填充；"
+            "竞品按预估销量排序，品牌补抓按搜索排名等间隔抽样，两者排序口径不同。")
+
+
 def _render_pipeline(result: dict[str, Any]) -> None:
     if result.get("terminated"):
         st.warning(f"⛔ 流程提前终止：{result.get('terminate_message')}")
@@ -496,9 +515,11 @@ def _render_pipeline(result: dict[str, Any]) -> None:
             st.caption(f"价格区间 {money(ps.get('min'), ccy)}–{money(ps.get('max'), ccy)}（标准差 {money(ps.get('std'), ccy)}，币种 {ccy}）｜平均评分 {ov['rating_stats'].get('avg')}｜平均评论数 {ov['reviews_stats'].get('avg')}")
             if ov.get("top_brands"):
                 st.dataframe(pd.DataFrame(ov["top_brands"]), width="stretch", hide_index=True)
-                st.caption(ov.get("brand_concentration_note", ""))
+            scope = _cr5_scope_text(ov) or ov.get("brand_concentration_note", "品牌字段不可用，未生成 Top 品牌")
+            if ov.get("brand_unknown_count"):
+                st.info(scope)
             else:
-                st.caption(ov.get("brand_concentration_note", "品牌字段不可用，未生成 Top 品牌"))
+                st.caption(scope)
         else:
             st.info("市场概览阶段未完成。")
         comp_env, comp = _stage_data(result, "competitor_analysis")
@@ -508,6 +529,7 @@ def _render_pipeline(result: dict[str, Any]) -> None:
             df = pd.DataFrame(comp["competitors"])
             show_cols = [c for c in ["asin", "title", "price", "rating", "review_count", "bsr", "estimated_sales", "brand", "listing_quality_score"] if c in df.columns]
             st.dataframe(df[show_cols], width="stretch", hide_index=True)
+            st.caption(_brand_coverage_text(comp["competitors"]))
         else:
             st.info("竞品分析阶段未完成。")
 
@@ -612,9 +634,11 @@ def _render_tool(intent: str, env: dict[str, Any]) -> None:
         c[3].metric("新品占比", f"{d['new_product_ratio'] * 100:.1f}%")
         if d.get("top_brands"):
             st.dataframe(pd.DataFrame(d["top_brands"]), width="stretch", hide_index=True)
-            st.caption(d.get("brand_concentration_note", ""))
+        scope = _cr5_scope_text(d) or d.get("brand_concentration_note", "品牌字段不可用，未生成 Top 品牌")
+        if d.get("brand_unknown_count"):
+            st.info(scope)
         else:
-            st.caption(d.get("brand_concentration_note", "品牌字段不可用，未生成 Top 品牌"))
+            st.caption(scope)
     elif intent == "trend_analysis":
         c = st.columns(3)
         c[0].metric("趋势方向", d["direction_label"],
@@ -649,6 +673,7 @@ def _render_tool(intent: str, env: dict[str, Any]) -> None:
             df = pd.DataFrame(comps)
             st.dataframe(df, width="stretch", hide_index=True,
                          column_config={"product_url": st.column_config.LinkColumn("链接")})
+            st.caption(_brand_coverage_text(comps))
             prices = [x["price"] for x in comps if x.get("price") is not None]
             if prices:
                 st.plotly_chart(px.histogram(x=prices, nbins=8, labels={"x": f"价格({_ccy})"}, title="竞品价格分布"), width="stretch")
@@ -1271,14 +1296,20 @@ def _render_m2_tab4(store, role: str) -> None:
             rbac.require(role, "resume")
             receipt = execute_purchase_order(store, po, st.session_state.get("m2_as_of", AS_OF))
             if receipt.confirmed:
-                st.success(f"ERP 已受理：PO 号 **{receipt.po_no}**（{receipt.message}）")
+                msg = f"ERP 已受理：PO 号 **{receipt.po_no}**（{receipt.message}）"
+                st.session_state[f"m2_erp_write_msg_{po.po_id}"] = ("success", msg)
             else:
-                st.error(f"ERP 拒绝：{receipt.message}")
+                st.session_state[f"m2_erp_write_msg_{po.po_id}"] = ("error", f"ERP 拒绝：{receipt.message}")
             st.rerun()
         except PermissionDenied as exc:
             st.error(f"权限不足：{exc}")
         except IllegalTransition as exc:
             st.error(f"状态机拦截：{exc}")
+
+    write_msg = st.session_state.pop(f"m2_erp_write_msg_{po.po_id}", None)
+    if write_msg:
+        kind, text = write_msg
+        (st.success if kind == "success" else st.error)(text)
 
     if po.erp_receipt:
         r = po.erp_receipt
@@ -1336,8 +1367,14 @@ def _render_m2_tab5(store, sku_key: str, role: str) -> None:
     if run.status == "PENDING_APPROVAL":
         po = store.orders[run.purchase_order["po_id"]]
         req = store.approvals[po.approval_id]
-        st.warning(f"⏸ 检查点：等待审批（审批单 {req.approval_id}，状态 {req.state}，需要 {'、'.join(req.required_approvers)}）。"
-                   "审批未完成时恢复运行会保持 PENDING_APPROVAL，不会写 ERP。")
+        if req.state == "APPROVED":
+            st.info(f"⏸ 检查点：审批已通过，等待从检查点恢复（审批单 {req.approval_id}，状态 {req.state}）。"
+                    "点击下方「从检查点恢复」后会写入 ERP 并继续到货跟踪。")
+        elif req.state == "PENDING":
+            st.warning(f"⏸ 检查点：等待审批（审批单 {req.approval_id}，状态 {req.state}，需要 {'、'.join(req.required_approvers)}）。"
+                       "审批未完成时恢复运行会保持 PENDING_APPROVAL，不会写 ERP。")
+        else:
+            st.error(f"⏸ 检查点：审批状态 {req.state}（审批单 {req.approval_id}），恢复运行不会写入 ERP。")
         pending = [x for x in req.required_approvers if x not in req.approved_by]
         if req.state == "PENDING" and pending:
             cols = st.columns(len(pending) + 1)
@@ -2018,7 +2055,7 @@ def render_module4(sub: str = "m4_metrics") -> None:
                 if sub_res.get("error"):
                     st.error(f"提交被拒：{sub_res['error']}")
                 else:
-                    st.success(f"已提交：{sub_res['approval_id']}｜状态 {sub_res['state']}｜路由 {sub_res.get('route')}｜"
+                    st.success(f"已提交：{sub_res['approval_id']}｜提交回执（提交时状态 {sub_res['state']}）｜路由 {sub_res.get('route')}｜"
                                f"风险 {sub_res.get('risk_level')}｜审批人 {'、'.join(sub_res.get('required_approvers', []))}"
                                + ("（幂等重放，未重复建单）" if sub_res.get("idempotent_replay") else ""))
                     st.caption(sub_res.get("reason") or sub_res.get("boundary_note", ""))
