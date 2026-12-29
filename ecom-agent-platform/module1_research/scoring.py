@@ -202,16 +202,15 @@ def derive_dimension_scores(
     else:
         out["profit"] = _missing("profit")
 
-    # 供应链：供应商数量 + 店铺评分
-    sup_list = (suppliers or {}).get("suppliers") or []
-    if sup_list:
-        n = len(sup_list)
-        ratings = [s["store_rating"] for s in sup_list if s.get("store_rating") is not None]
-        avg_rating = sum(ratings) / len(ratings) if ratings else 4.0
-        score = clamp(30.0 + 15.0 * n + 8.0 * avg_rating)
+    # 供应链：Amazon 品牌 / 店铺线索数量（线索见 supplier_sourcing 阶段）
+    # 只计品牌 / 店铺线索；类型「商品」是详情页未取到店铺名/品牌时的商品链接兜底，不算供应商线索
+    clue_list = [c for c in ((suppliers or {}).get("clues") or []) if str(c.get("kind") or "") != "商品"]
+    if clue_list:
+        n = len(clue_list)
+        score = clamp(30.0 + 15.0 * n)
         out["supply"] = {
             "score": round(score, 2),
-            "evidence": f"供应商 {n} 家 → 30 + 15×{n}；平均店铺评分 {avg_rating:.2f} → 8×{avg_rating:.2f}；合计 {round(score, 2)}（封顶 100）",
+            "evidence": f"Amazon 品牌 / 店铺线索 {n} 条 → 30 + 15×{n} = {round(score, 2)}（封顶 100）",
             "missing": False,
         }
     else:

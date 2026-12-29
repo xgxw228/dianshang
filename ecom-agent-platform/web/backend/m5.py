@@ -69,7 +69,7 @@ def _role_label(role: str) -> str:
 
 def _ctx_blocks(state: dict) -> list[dict[str, Any]]:
     return [B.form("m5_ctx_form", [
-        B.field("role", "当前角色（仅流程演示，非安全边界）", "select", state["m5_role"],
+        B.field("role", "当前角色（仅切换角色，非安全边界）", "select", state["m5_role"],
                 options=[(k, v) for k, v in SERVICE_ROLES.items()], live=True, span=2),
     ], [], live=True, auto_action="m5_set_ctx", layout="inline"),
             B.caption(f"数据观察日 {state['m5_as_of']}｜当前角色 {_role_label(state['m5_role'])}｜"
@@ -336,7 +336,7 @@ def build_page(state: dict, sub: str = "m5_rma") -> dict[str, Any]:
                     ], [{**h, "reasons": "；".join(h.get("reasons") or [])} for h in val["rejected"]]))
                 out.append(B.caption(val["note"]))
         out.append(B.caption("速率限制：" + json.dumps(sr["rate_limit"], ensure_ascii=False) if sr else
-                             "检索同时最多 2 个请求；排队超过 5 秒返回 HTTP 429 + Retry-After（本地演示可用模拟排队触发）。"))
+                             "检索同时最多 2 个请求；排队超过 5 秒返回 HTTP 429 + Retry-After（本地可用模拟排队触发）。"))
 
         out.append(B.markdown("### 引用支持性核验（FR-081：引用来自 hits 且原文支持当前结论）"))
         cd = svc.citation_demo(kb)
@@ -589,7 +589,7 @@ def act_illegal_jump(state: dict, p: dict[str, Any]) -> dict[str, Any]:
         state["m5_workflow"].advance(rma_id, target)
     except IllegalTransitionError as exc:
         return _toast("error", f"已拒绝非法跳步：{exc}")
-    return _toast("warning", f"演示异常：{rma_id} 意外跳到「{target}」")
+    return _toast("warning", f"流程异常：{rma_id} 意外跳到「{target}」")
 
 
 def act_set_style(state: dict, p: dict[str, Any]) -> dict[str, Any]:

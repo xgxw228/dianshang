@@ -1,4 +1,4 @@
-"""模块二（供应链计划）的 API 层：会话内保存 SupplyChainStore（演示数据 / ERP 只读复算 / 模块一衔接），
+"""模块二（供应链计划）的 API 层：会话内保存 SupplyChainStore（内置金样数据 / ERP 只读复算 / 模块一衔接），
 每个子页面返回结构化块；业务规则全部复用 module2_supply。"""
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from module2_supply.tracking import track_arrival
 from . import blocks as B
 from .util import auto_table
 
-DEMO_SOURCE = "金样演示（内置种子）"
+DEMO_SOURCE = "内置金样数据（默认）"
 ERP_SOURCE = "ERP 只读快照（仅读取，不写回）"
 ROLES = ["planner", "buyer", "viewer"]
 SUBS = {
@@ -561,7 +561,7 @@ def build_page(state: dict, sub: str = "m2_replenish") -> dict[str, Any]:
             state["m2_store"] = store
         store.autonomy = state.get("m2_autonomy", AutonomyLevel.SEMI_AUTO.value)
         if not store.skus:
-            out.append(B.alert("warning", "当前 store 没有 SKU 数据，请重置演示数据或通过衔接表单构建。"))
+            out.append(B.alert("warning", "当前 store 没有 SKU 数据，请重置为默认数据或通过衔接表单构建。"))
             return B.page(SUBS.get(sub, sub), out)
         sku_options = list(store.skus.keys())
         cur = state.get("m2_sku")
@@ -579,10 +579,10 @@ def build_page(state: dict, sub: str = "m2_replenish") -> dict[str, Any]:
             B.field("sku", "当前 SKU", "select", sku_key, options=sku_options, live=True),
         ]
         out.append(B.form("m2_ctx_form", ctx_fields,
-                          [B.button("重置演示数据", "m2_reset_demo", kind="default")],
+                          [B.button("重置为默认数据", "m2_reset_demo", kind="default")],
                           live=True, auto_action="m2_set_ctx", layout="inline"))
         if state.get("m2_handoff_active"):
-            out.append(B.caption("当前数据：模块一衔接手填构建（非金样演示）。"))
+            out.append(B.caption("当前数据：模块一衔接手填构建（非内置金样）。"))
         out.extend(_handoff_blocks(state))
         store = state.get("m2_store")
         sku_key = state.get("m2_sku", sku_key)
@@ -644,7 +644,7 @@ def act_reset_demo(state: dict, p: dict[str, Any]) -> dict[str, Any]:
     state["m2_scenario"] = scenario
     state["m2_data_source"] = DEMO_SOURCE
     _reset_m2_store(state, scenario)
-    return _toast("success", f"已重置演示数据：{SCENARIOS.get(scenario, scenario)}")
+    return _toast("success", f"已重置数据：{SCENARIOS.get(scenario, scenario)}")
 
 
 def act_select_po(state: dict, p: dict[str, Any]) -> dict[str, Any]:

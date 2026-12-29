@@ -76,13 +76,13 @@ class FxOverrideTest(unittest.TestCase):
 
 
 class PipelineCostTest(_PipelineFixture):
-    def test_default_profit_marks_demo_supplier_cost(self) -> None:
+    def test_default_profit_marks_default_cost_estimate(self) -> None:
         env = pipeline_stage_map(self.res)["profit_calculation"]["result"]
         data = env["data"]
-        self.assertEqual(data["cost_source"], "demo_supplier")
-        self.assertIn("演示货源", data["cost_basis"])
-        self.assertIn("成本价为演示货源估算", env["note"])
-        self.assertIn("演示成本估值", pipeline_stage_map(self.res)["profit_calculation"]["summary"])
+        self.assertEqual(data["cost_source"], "default_estimate")
+        self.assertIn("默认成本估算", data["cost_basis"])
+        self.assertIn("成本价为默认估算", env["note"])
+        self.assertIn("默认成本估算", pipeline_stage_map(self.res)["profit_calculation"]["summary"])
 
     def test_apply_cost_override_recomputes_profit_score_and_report(self) -> None:
         old_env = pipeline_stage_map(self.res)["profit_calculation"]["result"]
@@ -206,9 +206,12 @@ class ManualQuoteTest(_PipelineFixture):
 
     def test_handoff_without_manual_keeps_stage_data(self) -> None:
         h = build_handoff_from_result(self.res)
-        self.assertEqual(len(h["suppliers"]), len(pipeline_stage_map(self.res)["supplier_sourcing"]["result"]["data"]["suppliers"]))
-        self.assertTrue(h["supplier_source"]["is_demo"])
+        sup_data = pipeline_stage_map(self.res)["supplier_sourcing"]["result"]["data"]
+        self.assertEqual(len(h["suppliers"]), len(sup_data.get("suppliers", [])))
+        self.assertEqual(h["suppliers"], [])
+        self.assertFalse(h["supplier_source"]["is_demo"])
         self.assertNotIn("优先使用用户手动录入", h["note"])
+        self.assertIn("品牌 / 店铺线索不含报价", h["note"])
 
     def test_currency_and_mixed_cost(self) -> None:
         cny = validate_manual_quote({"name": "甲", "price": 72, "currency": "CNY"})

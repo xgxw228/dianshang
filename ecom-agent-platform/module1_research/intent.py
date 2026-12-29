@@ -150,6 +150,10 @@ def rule_recognize(text: str, settings: Optional[Settings] = None) -> dict[str, 
         if any(k.lower() in lowered for k in keys):
             intent = name
             break
+    # 「无人机选品」「帮我选品宠物饮水机」这类表达是让系统去做选品调研，不是方法问答：
+    # 归到 full_pipeline；带「怎么 / 如何 / 为什么 / 什么 / 吗 / 问号」的（如「你好，怎么选品」）仍按通用问答。
+    if intent == "qna" and "选品" in raw and not re.search(r"(怎么|如何|怎样|为什么|什么|哪|吗|？|\?)", raw):
+        intent = "full_pipeline"
     marketplace = _detect_marketplace(raw) or settings.default_marketplace or "US"
     keyword = extract_keyword(raw) if intent != "qna" else raw
     return {
@@ -169,6 +173,8 @@ _LLM_SYSTEM = (
     "full_pipeline（完整调研/全流程）、market_overview（市场概览）、trend（趋势）、competitor（竞品）、"
     "profit（利润测算）、keyword（关键词）、review（评论）、supplier（供应商）、category（类目）、"
     "score（综合评分）、qna（通用问答，无法归类时用这个）。\n"
+    "注意：用户说「<产品>选品」「帮我选品 / 选一下 <产品>」「想做 <产品>」是在要求做选品调研，"
+    "归 full_pipeline（keyword 填产品名）；只有问选品方法/指标（如「怎么选品」「选品看什么」）才归 qna。\n"
     "同时提取：keyword（核心品类关键词，尽量短的名词短语，不含站点和动词）；"
     "marketplace（US/UK/DE/JP/CA，未提及输出空字符串）；additional_params（对象，如售价、成本等数字，可为空对象）。\n"
     "只输出一个 JSON 对象，不要任何解释或 Markdown："
@@ -247,14 +253,14 @@ def _single_tool(intent: str, keyword: str, marketplace: str, params: dict[str, 
             refresh=refresh,
         )
     if intent == "supplier":
-        return tools.supplier_sourcing(keyword, refresh=refresh)
+        return tools.supplier_sourcing(keyword, marketplace=marketplace, refresh=refresh)
     if intent == "category":
         return tools.category_penetration(node=str(params.get("node") or keyword), depth=int(params.get("depth", 2)), refresh=refresh)
     if intent == "score":
         ov = tools.market_overview(keyword, marketplace, refresh=refresh)
         tr = tools.trend_analysis(keyword, marketplace, refresh=refresh)
         comp = tools.competitor_analysis(keyword, marketplace, refresh=refresh)
-        sup = tools.supplier_sourcing(keyword, refresh=refresh)
+        sup = tools.supplier_sourcing(keyword, marketplace=marketplace, refresh=refresh)
         pf = tools.profit_calculation(
             selling_price=float(params.get("selling_price", 39.99)),
             cost_price=float(params.get("cost_price", tools.default_cost_usd(keyword))),

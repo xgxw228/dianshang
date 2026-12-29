@@ -255,15 +255,59 @@ class TestTools(unittest.TestCase):
         with self.assertRaises(ValueError):
             compute_profit(selling_price=0, cost_price=1, weight_lb=1, dims_in=(1, 1, 1))
 
-    def test_supplier_sourcing_sorted_by_price_asc_and_demo_marked(self):
+    def test_supplier_sourcing_returns_clues_only_and_empty_offline(self):
         env = self.tools.supplier_sourcing("宠物饮水机")
-        self.assertTrue(env["is_demo"])
+        self.assertFalse(env["is_demo"])
         self.assertEqual(env["confidence"], CONF_LOW)
-        prices = [s["price"] for s in env["data"]["suppliers"]]
-        self.assertEqual(prices, sorted(prices))
-        self.assertEqual(env["data"]["count"], 5)
-        for key in ("name", "platform", "price", "min_order_qty", "store_rating", "total_revenue", "contact_info", "product_url"):
-            self.assertIn(key, env["data"]["suppliers"][0])
+        self.assertEqual(env["data"]["clues"], [])
+        self.assertEqual(env["data"]["count"], 0)
+        self.assertIn("未取得品牌 / 店铺线索", env["note"])
+
+    def test_supplier_clues_aggregated_from_amazon_products(self):
+        tools = ResearchTools(online=False)
+        products = [
+            {"asin": "B01", "title": "Fountain A", "brand": "BrandA",
+             "product_url": "https://www.amazon.com/dp/B01"},
+            {"asin": "B02", "title": "Fountain B", "brand": "BrandA",
+             "product_url": "https://www.amazon.com/dp/B02"},
+            {"asin": "B03", "title": "Fountain C", "brand": "BrandB",
+             "product_url": "https://www.amazon.com/dp/B03"},
+        ]
+        env = tools.supplier_sourcing("宠物饮水机", "US", products=products)
+        self.assertFalse(env["is_demo"])
+        clues = env["data"]["clues"]
+        self.assertEqual([c["name"] for c in clues], ["BrandA", "BrandB"])
+        self.assertEqual(clues[0]["count"], 2)
+        self.assertEqual(clues[0]["appear_in"], ["Fountain A", "Fountain B"])
+        self.assertEqual(clues[0]["amazon_url"], "https://www.amazon.com/dp/B01")
+        self.assertNotIn("price", clues[0])
+        self.assertNotIn("min_order_qty", clues[0])
+
+    def test_supplier_clues_fallback_to_product_link_when_no_brand_or_store(self):
+        tools = ResearchTools(online=False)
+        products = [
+            {"asin": "B0FALLBACK1", "title": "2.2 Gallon Pet Water Fountain with Filter", "brand": "未知品牌",
+             "product_url": "https://www.amazon.com/dp/B0FALLBACK1"},
+            {"asin": "B0FALLBACK2", "title": "Cat Water Fountain Stainless Steel", "brand": "",
+             "product_url": "https://www.amazon.com/dp/B0FALLBACK2"},
+        ]
+        env = tools.supplier_sourcing("宠物饮水机", "US", products=products)
+        clues = env["data"]["clues"]
+        self.assertEqual(len(clues), 2)  # 不再整表空白
+        self.assertTrue(all(c["kind"] == "商品" for c in clues))
+        self.assertEqual(clues[0]["amazon_url"], "https://www.amazon.com/dp/B0FALLBACK1")
+        self.assertTrue(clues[0]["name"].startswith("2.2 Gallon"))
+        self.assertEqual(env["confidence"], CONF_LOW)
+        self.assertIn("商品", env["note"])
+        self.assertEqual(env["data"]["product_link_count"], 2)
+
+    def test_supply_score_ignores_product_link_fallback(self):
+        only_products = derive_dimension_scores(suppliers={"clues": [
+            {"name": "Some title", "kind": "商品"}, {"name": "Other title", "kind": "商品"}]})
+        self.assertTrue(only_products["supply"]["missing"])
+        with_brand = derive_dimension_scores(suppliers={"clues": [
+            {"name": "BrandA", "kind": "品牌"}, {"name": "Some title", "kind": "商品"}]})
+        self.assertEqual(with_brand["supply"]["score"], 45.0)  # 只按 1 条品牌/店铺线索计
 
     def test_keyword_research_length_rule_and_groups(self):
         env = self.tools.keyword_research("宠物饮水机", "US", max_keywords=20)
@@ -381,7 +425,8 @@ class TestPipeline(unittest.TestCase):
         for f in REQUIRED_FIELDS:
             self.assertIn(f, report)
         self.assertIn("宠物饮水机", report)
-        self.assertIn("演示", report)
+        self.assertIn("品牌 / 店铺线索", report)
+        self.assertNotIn("演示", report)
         self.assertEqual(self.result["report_meta"]["generated_by"], "template")
         self.assertGreater(len(report), 3000)
 
@@ -452,7 +497,8 @@ class TestDegradeAndReportLLM(unittest.TestCase):
         self.assertTrue(env["ok"])
         self.assertTrue(env["is_demo"])
         self.assertEqual(env["confidence"], CONF_LOW)
-        self.assertIn("演示", env["source"])
+        self.assertIn("内置样本商品数据", env["source"])
+        self.assertNotIn("演示", env["source"])
         self.assertIn("模拟抓取异常", env["note"])
 
     def test_real_data_preferred_when_available(self):
@@ -562,6 +608,13 @@ class TestCacheAndRouting(unittest.TestCase):
         self.assertEqual(out["result"]["method"], "rule_fallback")
         self.assertTrue(out["result"]["answer"])
 
+    def test_product_selection_request_routes_to_pipeline(self):
+        tools = ResearchTools(online=False)
+        out = route("无人机选品", tools=tools, llm=None, use_llm=False)
+        self.assertEqual(out["intent"], "full_pipeline")
+        self.assertEqual(out["path"], "pipeline")
+        self.assertEqual(out["keyword"], "无人机")
+
     def test_single_tool_failure_degrades_to_qna(self):
         class BrokenTools(ResearchTools):
             def __init__(self):
@@ -603,9 +656,22 @@ class TestHandoff(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        from module1_research.manual_quotes import validate_manual_quote
+
         tool = ResearchTools(online=False)
         cls.result = run_pipeline("宠物饮水机", "US", tools=tool, use_llm_report=False)
-        cls.handoff = build_handoff_from_result(cls.result)
+        quotes = [
+            validate_manual_quote({"name": f"测试供应商{i}", "price": p, "moq": 2, "currency": "CNY",
+                                   "keyword": "宠物饮水机"})
+            for i, p in enumerate((36, 48, 42, 50, 45), 1)
+        ]
+        cls.handoff = build_handoff_from_result(cls.result, manual_quotes=quotes)
+        cls.handoff_no_quotes = build_handoff_from_result(cls.result)
+
+    def test_handoff_without_manual_quotes_has_no_supplier_rows(self):
+        h = self.handoff_no_quotes
+        self.assertEqual(h["suppliers"], [])
+        self.assertIn("品牌 / 店铺线索", h["note"])
 
     def test_handoff_only_mapped_fields(self):
         h = self.handoff
@@ -614,7 +680,6 @@ class TestHandoff(unittest.TestCase):
             self.assertIn("name", s)
             self.assertIn("price", s)
             self.assertIn("quality_note", s)
-            self.assertNotIn("lead_time_days", s)
             self.assertNotIn("compliance", s)
         self.assertIsNotNone(h["cost_price_usd"])
         self.assertTrue(h["missing_fields"])

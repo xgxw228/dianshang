@@ -21,7 +21,6 @@ from core.llm import LLMClient
 from core.settings import get_settings
 from module1_research import report as report_mod
 from module1_research.common import (
-    DEMO_TAG,
     MARKETPLACES,
     fx_rate_overrides,
     fx_source_label,
@@ -55,7 +54,7 @@ DEFAULT_PROFIT_INPUTS = {
 
 def _summary(stage_key: str, env: dict[str, Any]) -> str:
     d = env["data"]
-    prefix = DEMO_TAG + " " if env.get("is_demo") else ""
+    prefix = ""
     if stage_key == "market_overview":
         ps = d.get("price_stats", {})
         ccy = ps.get("currency", "USD")
@@ -81,7 +80,7 @@ def _summary(stage_key: str, env: dict[str, Any]) -> str:
         return f"{prefix}{d['competitor_count']} 个竞品，{price_txt}，平均评分 {d.get('avg_rating')}"
     if stage_key == "review_analysis":
         if not d.get("analyzed_review_count"):
-            return "无评论数据（空结构，Low 置信度）"
+            return "无评论数据（空结构）"
         pain = "、".join(x["keyword"] for x in d.get("top_pain_points", [])[:3]) or "无"
         s = d["sentiment_scores"]
         return (f"{prefix}分析 {d['analyzed_review_count']} 条评论，均分 {d.get('avg_rating')}，"
@@ -99,14 +98,21 @@ def _summary(stage_key: str, env: dict[str, Any]) -> str:
                      f"换算，{fx.get('rate_note') or fx_source_label(src)}）")
         elif src != "USD":
             extra = f"（{src} 不在汇率表，未换算，售价回退默认值）"
-        cost_tag = "（用户输入成本）" if d.get("cost_source") == "user_input" else "（演示成本估值）"
+        cost_tag = "（用户输入成本）" if d.get("cost_source") == "user_input" else "（默认成本估算）"
         return (f"{prefix}售价 ${d['selling_price']}，成本 ${d['cost_price']}{cost_tag}，净利润 ${d['net_profit']}，"
                 f"利润率 {d['profit_margin']}%{extra}")
     if stage_key == "supplier_sourcing":
-        if not d.get("suppliers"):
-            return f"{prefix}无匹配供应商"
-        pr = d["price_range"]
-        return f"{prefix}{d['count']} 家供应商，报价 {pr[0]}–{pr[1]} {d.get('currency', 'CNY')}，价格升序"
+        clues = d.get("clues") or []
+        if not clues:
+            return f"{prefix}未取得品牌 / 店铺线索"
+        real = [c for c in clues if c.get("kind") != "商品"]
+        fb = len(clues) - len(real)
+        text = f"{len(real)} 条品牌 / 店铺线索"
+        if fb:
+            text += f"、{fb} 条商品链接（详情页未取到店铺/品牌，点开可在卖家信息查看）"
+        if real:
+            text += "（按出现商品数降序，仅名称、链接与出现商品）"
+        return prefix + text
     if stage_key == "overall_score":
         return (f"综合 {d['overall_score']} 分，等级 {d['grade']}（{d['grade_label']}），"
                 f"建议动作 {d['recommendation']}")
@@ -273,9 +279,9 @@ def run_pipeline(
                 "selling_price_usd": selling_usd,
                 "note": fx_note,
             }
-            env["data"]["cost_source"] = "demo_supplier"
-            env["data"]["cost_basis"] = "演示货源最低报价 ÷ 7.2 默认估算（非真实报价）"
-            extra_note = "成本价为演示货源估算（非真实报价）；可在结果页输入真实成本重算利润与综合分。"
+            env["data"]["cost_source"] = "default_estimate"
+            env["data"]["cost_basis"] = "默认成本估算（未录入真实采购报价，可在结果页输入真实成本重算）"
+            extra_note = "成本价为默认估算（非真实报价）；可在结果页输入真实采购成本重算利润与综合分。"
             env["note"] = ((env.get("note") or "") + " " + extra_note + (" " + fx_note if fx_note else "")).strip()
             return env
         st = run_stage(6, _profit)
@@ -289,9 +295,12 @@ def run_pipeline(
                 )
                 skip_remaining(7)
 
-    # 8) 供应商寻源
+    # 8) 供应商寻源（Amazon 商品详情页：品牌 / 店铺线索）
     if not terminated:
-        run_stage(7, lambda: tools.supplier_sourcing(keyword, platform="1688", refresh=refresh))
+        def _supplier() -> dict[str, Any]:
+            comps = (state.get("competitor_analysis") or {}).get("competitors") or []
+            return tools.supplier_sourcing(keyword, marketplace=marketplace, refresh=refresh, products=comps or None)
+        run_stage(7, _supplier)
 
     # 9) 综合评分
     if not terminated:
@@ -389,7 +398,7 @@ def apply_cost_override(
     )
     env["data"]["fx"] = copy.deepcopy(old_data.get("fx") or {})
     env["data"]["cost_source"] = "user_input"
-    env["data"]["cost_basis"] = "用户输入的采购成本（USD，非演示估算）"
+    env["data"]["cost_basis"] = "用户输入的采购成本（USD）"
     env["note"] = ((env.get("note") or "")
                    + " 成本价为用户输入覆盖，利润与综合分已按该成本重算（确定性公式，未调用 LLM）。").strip()
     p_stage["result"] = env

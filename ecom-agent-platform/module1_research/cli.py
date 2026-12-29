@@ -4,7 +4,7 @@
 用法：
     python -X utf8 -m module1_research.cli              # 交互模式
     python -X utf8 -m module1_research.cli --once "帮我完整调研宠物饮水机 US 站"
-    python -X utf8 -m module1_research.cli --offline    # 不访问网络，直接用演示数据
+    python -X utf8 -m module1_research.cli --offline    # 不访问网络，使用内置样本数据
     python -X utf8 -m module1_research.cli --refresh --once "宠物饮水机"   # 忽略缓存强制重抓
     python -X utf8 -m module1_research.cli --clear-cache                 # 清空内存与磁盘缓存后退出
 """
@@ -47,9 +47,8 @@ def _print_pipeline(result: dict[str, Any]) -> None:
 
 
 def _print_tool(env: dict[str, Any]) -> None:
-    flag = "【演示数据】" if env.get("is_demo") else ""
     cached = "（缓存命中）" if env.get("cached") else ""
-    print(f"\n{flag}来源：{env.get('source')}｜置信度：{env.get('confidence')}｜更新时间：{env.get('updated_at')}{cached}")
+    print(f"\n来源：{env.get('source')}｜置信度：{env.get('confidence')}｜更新时间：{env.get('updated_at')}{cached}")
     if env.get("note"):
         print(f"说明：{env['note']}")
     print(json.dumps(env.get("data"), ensure_ascii=False, indent=2))
@@ -79,9 +78,9 @@ def code_label(intent: Optional[str]) -> str:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="选品调研 Agent CLI")
     parser.add_argument("--once", help="只执行一次查询后退出")
-    parser.add_argument("--offline", action="store_true", help="不访问网络，直接用演示数据兜底")
+    parser.add_argument("--offline", action="store_true", help="不访问网络，直接使用内置样本数据")
     parser.add_argument("--marketplace", default=None, help="覆盖目标站点（US/UK/DE/JP/CA）")
-    parser.add_argument("--no-llm", action="store_true", help="禁用 LLM，全部走规则兜底")
+    parser.add_argument("--no-llm", action="store_true", help="禁用 LLM，全部走规则 / 模板")
     parser.add_argument("--refresh", action="store_true",
                         help="忽略内存/磁盘结果缓存与失败负缓存，强制重新抓取")
     parser.add_argument("--clear-cache", action="store_true",

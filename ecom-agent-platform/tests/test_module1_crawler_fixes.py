@@ -8,7 +8,7 @@
 5. 验证页识别：评论页 / 搜索页 200 验证页要明确写原因
 6. 代理错误聚合：多候选失败时不能后一个覆盖前一个
 7. 搜索建议走代理候选并说明空列表原因
-8. 1688 登录 / 跳转空壳页明确提示
+8. 商品详情页解析店铺 / 卖家线索（Amazon 品牌 / 店铺线索，不再抓 1688）
 """
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ import module1_research.crawlers as crawlers
 from module1_research.crawlers import (
     AmazonCrawler,
     GoogleTrendsProvider,
-    SupplierCrawler,
     _parse_count,
     _parse_price,
     amazon_suggestions,
@@ -27,6 +26,7 @@ from module1_research.crawlers import (
     is_verification_html,
     normalize_product,
     parse_brand_from_detail,
+    parse_store_from_detail,
 )
 
 
@@ -295,16 +295,36 @@ class TrendsAndSuggestionsTest(unittest.TestCase):
         self.assertIn("直连", err)
 
 
-class SupplierErrorTest(unittest.TestCase):
-    def test_1688_login_shell_message(self):
-        page = "<html><script>window.location.href='https://login.1688.com/member/signin.htm';</script></html>"
-        cls = _StubCrawler.make(SupplierCrawler, [page])
-        c = cls([page])
-        rows, err = c.search("宠物饮水机", "1688", limit=5)
-        self.assertEqual(rows, [])
-        self.assertIn("跳转", err)
-        self.assertIn("登录", err)
-        self.assertEqual(c.last_error, err)
+class StoreClueParseTest(unittest.TestCase):
+    """供应商寻源改为 Amazon 品牌 / 店铺线索：详情页解析卖家名与店铺链接。"""
+
+    def test_parse_seller_from_seller_profile_trigger(self):
+        html = ('<div id="bylineInfo">Visit the Veken Store</div>'
+                '<a id="sellerProfileTriggerId" href="/sp?seller=A1X">Veken Official</a>')
+        clue = parse_store_from_detail(html, base_url="https://www.amazon.com")
+        self.assertEqual(clue["brand"], "Veken")
+        self.assertEqual(clue["store_name"], "Veken Official")
+        self.assertEqual(clue["kind"], "店铺")
+        self.assertEqual(clue["store_url"], "https://www.amazon.com/sp?seller=A1X")
+
+    def test_parse_store_falls_back_to_brand_store(self):
+        html = '<a id="bylineInfo" href="/stores/Veken/page/1">Visit the Veken Store</a>'
+        clue = parse_store_from_detail(html, base_url="https://www.amazon.com")
+        self.assertEqual(clue["store_name"], "Veken")
+        self.assertEqual(clue["kind"], "品牌")
+        self.assertIn("/stores/Veken", clue["store_url"])
+
+    def test_parse_merchant_info_sold_by(self):
+        html = ('<div id="merchant-info">Sold by PETLIBRO Direct and Fulfilled by Amazon.</div>'
+                '<div id="productDetails_feature_div"><table><tr><td>Brand Name</td><td>PETLIBRO</td></tr></table></div>')
+        clue = parse_store_from_detail(html)
+        self.assertEqual(clue["store_name"], "PETLIBRO Direct")
+        self.assertEqual(clue["brand"], "PETLIBRO")
+
+    def test_no_clue_when_fields_missing(self):
+        clue = parse_store_from_detail("<html><body>nothing</body></html>")
+        self.assertEqual(clue["store_name"], "")
+        self.assertEqual(clue["brand"], "")
 
 
 class BrandDetailEnrichmentTest(unittest.TestCase):

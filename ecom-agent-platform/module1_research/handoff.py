@@ -1,8 +1,9 @@
 """模块一 → 模块二 衔接（第 8 问裁定：只带对得上的字段，缺的留给模块二手填，不编默认值）。
 
 能对上的字段（依据 14.1.1 / 14.1.2 字段表）：
-- 供应商 name / 报价 price（CNY）/ 起订量 min_order_qty / 店铺评分+成交额 → quality_note 文本
+- 用户手动录入的供应商真实报价 name / price（CNY）/ 起订量 min_order_qty / 交期 → 供应商行；
 - 利润测算的 cost_price（USD，仅作参考展示，不直接当模块二 unit_cost——模块二 unit_cost 是人民币采购单价）
+- 供应商寻源阶段只提供 Amazon 品牌 / 店铺线索（无报价、MOQ、联系方式），不直接当供应商行。
 对不上、必须由用户在模块二补齐的字段：交期 lead_time_days（规则与每家供应商）、合规 compliance、
 箱规 carton、安全天数 safety_days、库存 on_hand / fba、销售窗口、预算 budget、观察日 as_of、SKU、unit_cost。
 build_store_from_handoff 在缺任一必填字段时返回 ok=False + missing_fields（遇阻即停，绝不硬凑，9.2.3）。
@@ -42,8 +43,8 @@ MISSING_FIELDS = [
 def build_handoff_from_result(result: dict[str, Any], manual_quotes: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     """从 Pipeline 结果提取可衔接字段。缺模块一结果时返回带空列表的骨架。
 
-    传入 manual_quotes（用户手动录入的真实报价）时优先于阶段结果（含演示兜底）：
-    供应商行与成本参考都取手动报价，标注「用户录入（非爬取）」。
+    供应商行只来自 manual_quotes（用户手动录入的真实报价）：
+    Amazon 品牌 / 店铺线索不含报价、MOQ，不能直接当供应商行；未录入时留给模块二手填。
     """
     stages = {s["key"]: s for s in result.get("stages", [])}
 
@@ -54,30 +55,9 @@ def build_handoff_from_result(result: dict[str, Any], manual_quotes: Optional[li
         return None
 
     sup_env = (stages.get("supplier_sourcing") or {}).get("result") or {}
-    sup_data = _data("supplier_sourcing") or {}
     profit_data = _data("profit_calculation") or {}
 
     rows: list[dict[str, Any]] = []
-    for s in sup_data.get("suppliers", []):
-        rating = s.get("store_rating")
-        revenue = s.get("total_revenue")
-        if rating is not None and rating < 4.6:
-            quality_note = f"模块一店铺评分 {rating}（偏低）"
-        elif rating is not None:
-            quality_note = f"模块一店铺评分 {rating}，近 90 天成交额约 ¥{revenue:,.0f}" if revenue else f"模块一店铺评分 {rating}"
-        else:
-            quality_note = "模块一未提供质量参考"
-        rows.append({
-            "name": s.get("name", ""),
-            "platform": s.get("platform", "1688"),
-            "price": s.get("price"),
-            "moq": s.get("min_order_qty"),
-            "store_rating": rating,
-            "total_revenue": revenue,
-            "product_url": s.get("product_url", ""),
-            "quality_note": quality_note,
-        })
-
     manual_used = bool(manual_quotes)
     if manual_used:
         # 模块二供应商报价是人民币口径：手报价若是外币，按当前汇率折成 CNY 再带入（原币与折算值写进质量备注）
@@ -97,7 +77,7 @@ def build_handoff_from_result(result: dict[str, Any], manual_quotes: Optional[li
                         f"用户录入报价（原币 {ccy} {raw_price:g}，无可用汇率未折算；非爬取，采购前需人工核实）")
             manual_rows.append({
                 "name": q.get("name", ""),
-                "platform": q.get("platform", "1688"),
+                "platform": q.get("platform") or "手工询价",
                 "price": cny_price,
                 "currency": "CNY",
                 "original_currency": ccy,
@@ -115,8 +95,8 @@ def build_handoff_from_result(result: dict[str, Any], manual_quotes: Optional[li
         {"source": "用户录入（非爬取）", "confidence": "Medium", "is_demo": False,
          "updated_at": sup_env.get("updated_at")}
         if manual_used else
-        {"source": sup_env.get("source"), "confidence": sup_env.get("confidence"),
-         "is_demo": sup_env.get("is_demo"), "updated_at": sup_env.get("updated_at")}
+        {"source": "用户手动录入（尚未录入）", "confidence": "Low", "is_demo": False,
+         "updated_at": sup_env.get("updated_at")}
     )
     note = (
         "只带入能对应上的字段（供应商名称/报价/MOQ/质量参考）；交期、合规、箱规、安全天数、"
@@ -125,6 +105,8 @@ def build_handoff_from_result(result: dict[str, Any], manual_quotes: Optional[li
     )
     if manual_used:
         note += " 本次优先使用用户手动录入的真实报价（非爬取）；成本参考取手动最低报价按当前 CNY 汇率折 USD。"
+    else:
+        note += " Amazon 品牌 / 店铺线索不含报价与 MOQ，需在模块一手动录入真实报价或直接在模块二填写供应商。"
 
     return {
         "keyword": result.get("keyword", ""),

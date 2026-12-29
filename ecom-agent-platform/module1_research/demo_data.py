@@ -231,49 +231,12 @@ def demo_trend(keyword: str, marketplace: str = "US", timeframe: str = "12m") ->
         "yoy_growth": growth,
         "peak_months": compute_peak_months(points),
         "trend_data": [{"date": d, "value": v} for d, v in points],
-        "source": "内置演示数据（Google Trends 不可达兜底）",
+        "source": "内置月度趋势序列",
         "confidence": "Low",
         "keyword": keyword,
         "marketplace": marketplace,
         "timeframe": timeframe,
     }
-
-
-# ---------------- 供应商（演示） ----------------
-
-_CITIES = ["义乌", "深圳", "广州", "宁波", "东莞", "佛山", "杭州"]
-_SUP_SUFFIX = ["宠物用品厂", "日用品有限公司", "工艺品厂", "家居用品厂", "智能制造有限公司"]
-_CONTACT_MODES = ["1688 旺旺联系（演示）", "电话 138****0000（演示）", "在线客服（演示）"]
-
-
-def demo_suppliers(keyword: str, platform: str = "1688", count: int = 5) -> list[dict[str, Any]]:
-    rng = _seed_rng("suppliers", keyword, platform)
-    base_price = 40.0 + rng.random() * 20.0  # 40–60 CNY（演示）
-    names_used: set[str] = set()
-    rows: list[dict[str, Any]] = []
-    for i in range(count):
-        while True:
-            name = f"{rng.choice(_CITIES)}市{rng.choice(_SUP_SUFFIX)}（{i + 1}号店）"
-            if name not in names_used:
-                names_used.add(name)
-                break
-        price_cny = round(base_price * rng.uniform(0.85, 1.25), 1)
-        moq = rng.choice([2, 10, 20, 30, 50, 100])
-        rating = round(rng.uniform(4.2, 4.9), 1)
-        revenue = round(rng.uniform(0.8, 25.0) * 10000, 0)
-        is_alibaba = platform.lower() == "alibaba"
-        rows.append({
-            "name": name,
-            "platform": "Alibaba" if is_alibaba else "1688",
-            "price": round(price_cny / 7.2, 2) if is_alibaba else price_cny,
-            "min_order_qty": moq,
-            "store_rating": rating,
-            "total_revenue": revenue,
-            "contact_info": rng.choice(_CONTACT_MODES),
-            "product_url": f"https://detail.{'alibaba.com' if is_alibaba else '1688.com'}/offer/demo-{keyword}-{i + 1}.html",
-        })
-    rows.sort(key=lambda r: r["price"])
-    return rows
 
 
 # ---------------- 评论（演示） ----------------

@@ -31,7 +31,7 @@ class RMAWorkflow:
             raise KeyError(f"未知 RMA：{rma_id}")
         return self.records[rma_id]
 
-    def advance(self, rma_id: str, to_stage: Optional[str] = None, at: str = "演示推进") -> dict[str, Any]:
+    def advance(self, rma_id: str, to_stage: Optional[str] = None, at: str = "流程推进") -> dict[str, Any]:
         rec = self.get(rma_id)
         cur = rec["stage"]
         if cur == RMA_FINAL_STAGE:
@@ -47,7 +47,7 @@ class RMAWorkflow:
         return rec
 
     def record_refund(self, rma_id: str, amount_cents: int, currency: str, refund_id: str,
-                      at: str = "演示确认") -> dict[str, Any]:
+                      at: str = "流程确认") -> dict[str, Any]:
         """独立记录退款动作：不改变库存回补状态。"""
         rec = self.get(rma_id)
         if rec["stage"] not in ("检验", "处置"):
@@ -59,7 +59,7 @@ class RMAWorkflow:
         return rec
 
     def record_restock(self, rma_id: str, qty: int, restockable: bool, reason: str = "",
-                       at: str = "演示确认") -> dict[str, Any]:
+                       at: str = "流程确认") -> dict[str, Any]:
         """独立记录库存回补动作：不改变退款状态。"""
         rec = self.get(rma_id)
         if rec["stage"] not in ("检验", "处置"):

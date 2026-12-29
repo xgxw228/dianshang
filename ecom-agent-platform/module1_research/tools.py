@@ -24,7 +24,6 @@ from module1_research.common import (
     CONF_HIGH,
     CONF_LOW,
     CONF_MEDIUM,
-    FX_CNY_PER_USD,
     MARKETPLACES,
     TREND_LOW_SAMPLE_NONZERO_RATIO,
     clamp,
@@ -34,7 +33,6 @@ from module1_research.common import (
 from module1_research.crawlers import (
     AmazonCrawler,
     GoogleTrendsProvider,
-    SupplierCrawler,
     amazon_suggestions,
     trend_sample_stats,
 )
@@ -44,6 +42,8 @@ from module1_research.scoring import compute_overall, listing_quality_score
 
 DIRECTION_LABELS = {"up": "上升", "stable": "稳定", "down": "下行"}
 NEW_PRODUCT_REVIEW_THRESHOLD = 100  # 评论数 < 100 视为新品（演示口径）
+DEFAULT_COST_USD = 6.5  # 未录入真实采购成本时的默认成本估算（USD）；可在结果页按真实成本重算
+SUPPLIER_CLUE_LIMIT = 6  # 供应商寻源默认查看前 N 个商品详情页（品牌 / 店铺线索）
 
 ACCESSORY_FLAG = "疑似配件"
 VARIANT_FLAG = "同款变体"
@@ -284,7 +284,7 @@ def summarize_market(products: list[dict[str, Any]]) -> dict[str, Any]:
         "top_brands": top_brands,
         "new_product_count": new_count,
         "new_product_ratio": round(new_count / total, 4) if total else 0.0,
-        "new_product_rule": f"评论数 < {NEW_PRODUCT_REVIEW_THRESHOLD} 视为新品（演示口径）",
+        "new_product_rule": f"评论数 < {NEW_PRODUCT_REVIEW_THRESHOLD} 视为新品",
     }
 
 
@@ -332,7 +332,6 @@ class ResearchTools:
         cache: Optional[TTLCache] = None,
         amazon: Any = None,
         trends: Any = None,
-        suppliers: Any = None,
         brand_cache: Any = None,
         result_cache: Any = None,
     ):
@@ -342,9 +341,7 @@ class ResearchTools:
         self._amazon = amazon
         self._amazon_injected = amazon is not None  # 注入的替身/自定义源：品牌补齐只走它自己实现的 fetch_brand
         self._trends = trends
-        self._suppliers = suppliers
         self._trends_injected = trends is not None
-        self._suppliers_injected = suppliers is not None
         # 品牌持久缓存：None=首次用到时按配置懒加载；传入实例=直接用；False=禁用
         self._brand_cache = brand_cache
         # 结果信封持久缓存：None=首次用到时按配置懒加载；传入实例=直接用；False=禁用
@@ -399,7 +396,7 @@ class ResearchTools:
         """
         key = TTLCache.make_key(tool, params)
         disk = None
-        if persist and self.online and not (self._amazon_injected or self._trends_injected or self._suppliers_injected):
+        if persist and self.online and not (self._amazon_injected or self._trends_injected):
             disk = self._get_result_cache()
         disk_key = ResultCache.make_key(tool, params)
         if not refresh:
@@ -416,11 +413,12 @@ class ResearchTools:
                     return disk_hit
         result = compute()
         result["cached"] = False
-        # 真实结果缓存 6 小时；演示兜底结果只留 60 秒（内存），避免一次失败把同一关键词锁死 6 小时
-        ttl = DEMO_CACHE_TTL_SECONDS if result.get("is_demo") else None
+        short = bool(result.pop("_short_cache", False))
+        # 真实结果缓存 6 小时；演示兜底 / 空结果只留 60 秒（内存），避免一次失败把同一关键词锁死
+        ttl = DEMO_CACHE_TTL_SECONDS if (result.get("is_demo") or short) else None
         self.cache.set(key, result, ttl_seconds=ttl)
         if disk is not None:
-            disk_ttl = DEMO_DISK_TTL_SECONDS if result.get("is_demo") else float(self.settings.cache_ttl_hours) * 3600.0
+            disk_ttl = DEMO_DISK_TTL_SECONDS if (result.get("is_demo") or short) else float(self.settings.cache_ttl_hours) * 3600.0
             disk.put(disk_key, result, ttl_seconds=disk_ttl)
             disk.save()
         return result
@@ -434,11 +432,6 @@ class ResearchTools:
         if self._trends is None:
             self._trends = GoogleTrendsProvider()
         return self._trends
-
-    def _get_suppliers(self):
-        if self._suppliers is None:
-            self._suppliers = SupplierCrawler(self.settings)
-        return self._suppliers
 
     def _get_brand_cache(self):
         """品牌本地持久缓存；配置为 off 时返回 None（不读不写磁盘）。"""
@@ -657,10 +650,10 @@ class ResearchTools:
             reason = error or "真实抓取返回结果不足 3 条"
             return envelope(
                 {"keyword": keyword, "marketplace": marketplace, "products": demo[:limit], "count": len(demo[:limit])},
-                source="内置演示数据（真实抓取不可用时的兜底，非真实商品）",
+                source="内置样本商品数据",
                 confidence=CONF_LOW,
                 is_demo=True,
-                note=f"真实抓取不可用（{reason}）；已使用演示数据兜底，置信度 Low，不得当作真实市场数据。",
+                note=f"实时列表暂不可用（{reason}）；当前展示内置样本商品数据。",
             )
 
         return self._cached("search_products", params, compute, refresh)
@@ -752,7 +745,7 @@ class ResearchTools:
                 source=demo["source"],
                 confidence=CONF_LOW,
                 is_demo=True,
-                note=f"Google Trends 不可用（{error or '无数据'}）；已使用演示趋势序列兜底，置信度 Low。",
+                note=f"Google Trends 暂不可用（{error or '无数据'}）；当前使用内置月度趋势序列。",
             )
 
         return self._cached("trend_analysis", params, compute, refresh)
@@ -776,7 +769,7 @@ class ResearchTools:
                 "tree": pruned,
                 "node_count": self._count_nodes(pruned),
             }
-            note = "BSR 基准线与类目规模为估计值；内置类目树为演示结构，不接真实类目接口。"
+            note = "BSR 基准线与类目规模为估计值；类目树为内置结构，不接真实类目接口。"
             if node and matched is None:
                 note = f"未找到类目节点「{node}」，返回空树。{note}"
             return envelope(data, source="内置类目树（估计值）", confidence=CONF_LOW, is_demo=True, note=note)
@@ -945,9 +938,9 @@ class ResearchTools:
             else:
                 reviews = demo_data.demo_reviews(asins, max_reviews)
                 is_demo = True
-                source = "内置演示评论数据（示例评论，非真实评论）"
+                source = "内置样本评论数据"
                 confidence = CONF_LOW
-                note = f"真实评论不可用（{error or '真实评论不足 5 条'}）；已使用演示评论兜底，置信度 Low。"
+                note = f"商品评论暂不可用（{error or '真实评论不足 5 条'}）；当前使用内置示例评论。"
 
             data = self._analyze_reviews(asins, reviews)
             return envelope(data, source=source, confidence=confidence, is_demo=is_demo, note=note)
@@ -1048,9 +1041,9 @@ class ResearchTools:
             if is_demo or len(words) < 3:
                 words = demo_data.demo_keyword_expansions(seed_keyword, max_keywords)
                 is_demo = True
-                source = "内置演示关键词扩展（Amazon 搜索建议不可用时的兜底）"
+                source = "内置扩展词库"
                 confidence = CONF_LOW
-                note = f"搜索建议不可用（{error or '建议不足 3 条'}）；已使用预设扩展词兜底，置信度 Low；搜索量 / CPC 均为估算。"
+                note = f"搜索建议暂不可用（{error or '建议不足 3 条'}）；当前使用内置扩展词，搜索量 / CPC 均为估算。"
             else:
                 source = "Amazon 搜索建议（Autocomplete）"
                 confidence = CONF_MEDIUM
@@ -1118,66 +1111,132 @@ class ResearchTools:
 
         return self._cached("profit_calculation", params, safe_compute, refresh, persist=False)
 
-    # ---------- FR-011 供应商寻源 ----------
+    # ---------- FR-011 供应商寻源（Amazon 商品详情页：品牌 / 店铺线索） ----------
+
+    def _fetch_supplier_clues(self, products: list[dict[str, Any]], marketplace: str,
+                              limit: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        """从商品列表提取品牌 / 店铺线索：按店铺或品牌聚合，每条含名称、Amazon 链接、出现在哪些商品。
+
+        - 商品已带品牌时先记下；同时读详情页拿店铺名 / 卖家名 / 店铺链接（并发、短重试）；
+        - 详情页取不到时退回商品自带品牌；
+        - 不产出报价、MOQ、联系方式（Amazon 不提供这些字段，不编造）。
+        """
+        domain = MARKETPLACES.get(marketplace, MARKETPLACES["US"])["domain"]
+        base_url = f"https://www.amazon.{domain}"
+        items = [p for p in (products or []) if p.get("asin")][:limit]
+        if not items:
+            return [], {"checked": 0, "detail_ok": 0, "detail_failed": 0}
+        crawler = self._get_amazon() if self.online else None
+        can_detail = self.online and crawler is not None and hasattr(crawler, "fetch_store_clue")
+        detail: dict[str, dict[str, str]] = {}
+
+        def _work(p: dict[str, Any]) -> tuple[str, dict[str, str]]:
+            asin = str(p.get("asin") or "").upper()
+            try:
+                clue, _err = crawler.fetch_store_clue(asin, marketplace)
+            except Exception:  # noqa: BLE001 - 单条详情页失败不阻断其余线索
+                clue = {}
+            return asin, clue or {}
+
+        if can_detail:
+            with ThreadPoolExecutor(max_workers=min(3, len(items))) as pool:
+                for asin, clue in pool.map(_work, items):
+                    detail[asin] = clue
+
+        groups: dict[str, dict[str, Any]] = {}
+        ok_cnt = failed = fallback = 0
+        for p in items:
+            asin = str(p.get("asin") or "").upper()
+            clue = detail.get(asin) or {}
+            if clue.get("store_name"):
+                ok_cnt += 1
+            elif can_detail:
+                failed += 1
+            brand = str(clue.get("brand") or p.get("brand") or "").strip()
+            brand = "" if brand in ("未知品牌", "未知") else brand
+            title = str(p.get("title") or asin)
+            name = str(clue.get("store_name") or brand).strip()
+            if name:
+                kind = str(clue.get("kind") or ("品牌" if name == brand else "店铺"))
+                url = str(clue.get("store_url") or p.get("product_url") or f"{base_url}/dp/{asin}")
+            else:
+                # 既没有店铺名也没有品牌：不丢行、不编供应商名，给「商品」级线索（标题 + 商品链接），
+                # 点开 Amazon 商品页可在卖家信息里看到真实卖家，避免整张表空白。
+                fallback += 1
+                name = title[:60]
+                kind = "商品"
+                url = str(p.get("product_url") or f"{base_url}/dp/{asin}")
+            key = name.casefold()
+            g = groups.get(key)
+            if g is None:
+                groups[key] = {"name": name, "kind": kind, "amazon_url": url,
+                               "appear_in": [title], "asins": [asin], "count": 1}
+            else:
+                g["count"] += 1
+                g["asins"].append(asin)
+                if title not in g["appear_in"] and len(g["appear_in"]) < 5:
+                    g["appear_in"].append(title)
+        rows = list(groups.values())
+        rows.sort(key=lambda r: (r["kind"] == "商品", -r["count"], r["name"].casefold()))
+        return rows[:max(1, limit)], {"checked": len(items), "detail_ok": ok_cnt,
+                                      "detail_failed": failed, "fallback": fallback}
 
     def supplier_sourcing(
-        self, product_name: str, price_min: Optional[float] = None, price_max: Optional[float] = None,
-        moq: Optional[int] = None, platform: str = "1688", limit: int = 10, refresh: bool = False,
+        self, product_name: str, marketplace: str = "US", limit: int = SUPPLIER_CLUE_LIMIT,
+        refresh: bool = False, products: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
-        params = {
-            "product_name": product_name, "price_min": price_min, "price_max": price_max,
-            "moq": moq, "platform": platform, "limit": limit,
-        }
+        """FR-011 供应商寻源：只从 Amazon 商品详情页提取品牌 / 店铺线索。
+
+        - 可传入竞品列表（products）复用已抓到的商品；否则用 Amazon 搜索前 N 个商品；
+        - 输出线索表：名称、类型（品牌 / 店铺）、Amazon 链接、出现在哪些商品、出现次数；
+        - 不含报价、MOQ、联系方式；抓不到就返回空线索并说明原因，不编造。
+        """
+        params = {"product_name": product_name, "marketplace": marketplace, "limit": limit}
 
         def compute() -> dict[str, Any]:
-            rows: list[dict[str, Any]] = []
             error = ""
-            if self.online:
+            items: list[dict[str, Any]] = []
+            if products:
+                items = [dict(p) for p in products]
+            elif self.online:
                 try:
-                    raw, error = self._get_suppliers().search(product_name, platform, limit)
-                    rows = raw or []
+                    base = self.search_products(product_name, marketplace, limit=24, refresh=refresh)
+                    if base.get("is_demo"):
+                        reason_match = re.search(r"暂不可用（(.+?)）", base.get("note") or "")
+                        error = f"Amazon 商品列表暂不可用（{reason_match.group(1) if reason_match else '未取得真实商品列表'}）"
+                    else:
+                        items = list((base.get("data") or {}).get("products") or [])
                 except Exception as exc:  # noqa: BLE001
                     error = f"{type(exc).__name__}: {exc}"
-                    rows = []
             else:
-                error = "离线模式（未尝试真实抓取）"
+                error = "离线模式（未抓取 Amazon 商品页）"
 
-            if rows:
-                source = f"{platform} 搜索结果页（真实抓取）"
-                confidence = CONF_MEDIUM
-                is_demo = False
-                note = "真实抓取结果；店铺评分 / 起订量等字段可能不完整，采购前请人工核实。"
-            else:
-                rows = demo_data.demo_suppliers(product_name, platform)
-                source = "内置演示供应商数据（真实抓取不可用时的兜底）"
-                confidence = CONF_LOW
-                is_demo = True
-                note = f"真实抓取不可用（{error or '无结果'}）；已使用演示供应商兜底，置信度 Low，链接与联系方式均为演示。"
-
-            filtered = []
-            for r in rows:
-                if price_min is not None and (r.get("price") is None or r["price"] < price_min):
-                    continue
-                if price_max is not None and (r.get("price") is None or r["price"] > price_max):
-                    continue
-                if moq is not None and (r.get("min_order_qty") or 0) > moq:
-                    continue
-                filtered.append(r)
-            filtered.sort(key=lambda r: (r.get("price") is None, r.get("price") or 0, r.get("name", "")))
-            filtered = filtered[:limit]
-            prices = [r["price"] for r in filtered if r.get("price") is not None]
+            rows, info = self._fetch_supplier_clues(items, marketplace, limit)
             data = {
                 "product_name": product_name,
-                "platform": platform,
-                "suppliers": filtered,
-                "count": len(filtered),
-                "price_range": [round(min(prices), 2), round(max(prices), 2)] if prices else None,
-                "filters": {"price_min": price_min, "price_max": price_max, "moq": moq},
-                "currency": "USD" if platform.lower() == "alibaba" else "CNY",
+                "marketplace": marketplace,
+                "clues": rows,
+                "count": len(rows),
+                "checked_products": info.get("checked", 0),
+                "product_link_count": info.get("fallback", 0),
             }
-            if not filtered and rows:
-                note += " 筛选后无匹配供应商。"
-            return envelope(data, source=source, confidence=confidence, is_demo=is_demo, note=note)
+            if rows:
+                real = [c for c in rows if c.get("kind") != "商品"]
+                note = (f"线索来自 Amazon 商品详情页（查看前 {info['checked']} 个商品）；仅含品牌 / 店铺名、链接与"
+                        "出现在哪些商品，不含报价、MOQ 与联系方式，采购前请人工核实。")
+                if info.get("detail_failed"):
+                    note += f" 其中 {info['detail_failed']} 个商品详情页未取到店铺名，已用商品品牌或商品链接代替。"
+                if info.get("fallback"):
+                    note += (f" 另有 {info['fallback']} 个商品既未取到店铺名也未取到品牌，"
+                             "以商品标题 + 商品链接列出（类型「商品」），点开后在卖家信息里查看真实卖家。")
+                return envelope(data, source="Amazon 商品详情页（品牌 / 店铺线索）",
+                                confidence=CONF_MEDIUM if real else CONF_LOW, is_demo=False, note=note)
+            if not error:
+                error = "商品详情页未解析到品牌 / 店铺线索"
+            env = envelope(data, source="Amazon 商品详情页（品牌 / 店铺线索）", confidence=CONF_LOW,
+                           is_demo=False, note=f"未取得品牌 / 店铺线索：{error}。可改用手动录入真实报价。")
+            env["_short_cache"] = True
+            return env
 
         return self._cached("supplier_sourcing", params, compute, refresh)
 
@@ -1207,9 +1266,8 @@ class ResearchTools:
 
         return self._cached("overall_score", params, compute, refresh, persist=False)
 
-    # ---------- 辅助：默认成本价（用于利润阶段前缺少供应商阶段时的演示输入） ----------
+    # ---------- 辅助：默认成本价（未录入真实采购成本时的成本估算） ----------
 
     def default_cost_usd(self, keyword: str) -> float:
-        """按演示货源最低报价 ÷ 7.2 估算成本价（USD）。仅作为利润测算的默认输入，非真实报价。"""
-        rows = demo_data.demo_suppliers(keyword, "1688")
-        return round(rows[0]["price"] / FX_CNY_PER_USD, 2) if rows else 6.5
+        """默认成本估算（USD）；不代表真实报价，可在结果页输入真实采购成本重算利润与综合分。"""
+        return DEFAULT_COST_USD

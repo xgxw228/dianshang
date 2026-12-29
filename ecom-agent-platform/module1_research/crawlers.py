@@ -1,8 +1,8 @@
 """模块一 选品调研 —— 真实抓取器（复用工作区两个 demo 的请求策略）。
 
 - AmazonCrawler：复用 amazon_crawler_app.py 的请求头 / 重试 / 退避 / 解析选择器，去掉 Streamlit 依赖；
+  商品详情页同时解析品牌与店铺（卖家 / 品牌店）线索，供供应商寻源模块使用；
 - GoogleTrendsProvider：复用 google_trends_demo.py 的趋势方向、变化率、峰值月份算法；取数改走 httpx 直调 Trends 接口（python 版 pytrends 走本地 HTTP 代理会 502 且缺浏览器头被 429）
-- SupplierCrawler：尝试 1688 / Alibaba 搜索页，遇到拦截页直接放弃（不绕过反爬）；
 - 所有方法失败时不抛异常，返回空结果 + 原因字符串，由 tools 层决定是否用演示数据兜底。
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Optional
-from urllib.parse import quote_plus, unquote
+from urllib.parse import quote_plus, unquote, urljoin
 
 import httpx
 from bs4 import BeautifulSoup
@@ -149,14 +149,7 @@ class BaseCrawler:
     def _delay(self) -> None:
         time.sleep(self.BASE_DELAY + random.uniform(0, 1.0))
 
-    def request_text(self, url: str, retries: Optional[int] = None,
-                     retry_delay: Optional[float] = None) -> Optional[str]:
-        """请求一个 URL。
-
-        - 默认（搜索 / 主数据）：按 MAX_RETRIES（默认 4）重试，间隔 BASE_DELAY + 0–1s；超时退避 2^attempt 秒；
-        - 传 retries / retry_delay 时按显式次数与固定间隔重试（详情页品牌、评论页等补充数据用短重试，
-          避免一条 503 等 4 次 × 2–3s 拖慢整个品牌窗口）。
-        """
+    def _ensure_client(self) -> httpx.Client:
         if self._client is None:
             self._client = httpx.Client(
                 # 连接超时与读取超时分开：连不上 5s 就换下一次重试，不再等满 12s×4
@@ -168,13 +161,34 @@ class BaseCrawler:
             )
         for ck, cv in self._cookies.items():
             self._client.cookies.set(ck, cv)
+        return self._client
+
+    def _renew_client(self) -> None:
+        """丢弃当前连接，下次请求重新建连（经代理重新选出口）。
+
+        仅处理真实 httpx.Client；测试里的替身客户端保持不变（否则会被重建为真客户端）。
+        """
+        if isinstance(self._client, httpx.Client):
+            self.close()
+
+    def request_text(self, url: str, retries: Optional[int] = None,
+                     retry_delay: Optional[float] = None) -> Optional[str]:
+        """请求一个 URL。
+
+        - 默认（搜索 / 主数据）：按 MAX_RETRIES（默认 4）重试，间隔 BASE_DELAY + 0–1s；超时退避 2^attempt 秒；
+        - 传 retries / retry_delay 时按显式次数与固定间隔重试（详情页品牌、评论页等补充数据用短重试，
+          避免一条 503 等 4 次 × 2–3s 拖慢整个品牌窗口）；
+        - 遇到 5xx 响应后丢弃当前连接再重试：代理节点返回 503 时换一条连接（换出口）有机会恢复，
+          否则同一连接上的 4 次重试会一起失败（2026-12-29 实测：同节点连续 503，新连接即 200）。
+        """
         self.last_error = ""
         self.request_attempts = 0
         attempts = self.MAX_RETRIES if retries is None else max(1, int(retries))
         for attempt in range(attempts):
+            client = self._ensure_client()
             try:
                 self.request_attempts += 1
-                resp = self._client.get(url)
+                resp = client.get(url)
                 self.last_status = resp.status_code
                 if resp.status_code == 200:
                     return resp.text
@@ -183,6 +197,8 @@ class BaseCrawler:
                 self.last_error = f"HTTP {resp.status_code}: {resp.reason_phrase}" + (f"；摘要：{hint}" if hint else "")
                 if resp.status_code in (403, 404):
                     return None
+                if resp.status_code >= 500 and attempt < attempts - 1:
+                    self._renew_client()
             except (httpx.TimeoutException, httpx.RequestError) as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 if attempt == attempts - 1:
@@ -349,6 +365,53 @@ def parse_brand_from_detail(html: str) -> str:
     return ""
 
 
+def parse_store_from_detail(html: str, base_url: str = "") -> dict[str, str]:
+    """从 Amazon 商品详情页解析店铺线索：品牌、卖家名（Sold by）、店铺 / 卖家链接。
+
+    解析不到就留空，不猜；品牌复用 parse_brand_from_detail。
+    """
+    out = {"brand": "", "store_name": "", "store_url": "", "kind": ""}
+    if not html:
+        return out
+    brand = parse_brand_from_detail(html)
+    out["brand"] = brand
+    soup = BeautifulSoup(html, "html.parser")
+
+    # 1) Buy Box 的「Sold by」卖家链接（#sellerProfileTriggerId）
+    seller = soup.select_one("#sellerProfileTriggerId")
+    if seller is not None:
+        name = _clean_brand(seller.get_text(" ", strip=True))
+        if name and name.lower() not in _GENERIC_BRAND_VALUES:
+            out["store_name"] = name
+            out["kind"] = "店铺"
+            href = str(seller.get("href") or "")
+            if href:
+                out["store_url"] = urljoin(base_url, href) if base_url else href
+    # 2) merchant-info 文本：「Sold by XXX」
+    if not out["store_name"]:
+        info = soup.select_one("#merchant-info")
+        if info is not None:
+            text = _clean_brand(info.get_text(" ", strip=True))
+            m = re.search(r"Sold by\s+(.+?)(?:\.|,|\s+and\s+Fulfilled|\s+Fulfilled by|\s+ships from|$)", text, re.I)
+            if m:
+                name = _clean_brand(m.group(1))
+                if name and name.lower() not in _GENERIC_BRAND_VALUES:
+                    out["store_name"] = name
+                    out["kind"] = "店铺"
+    # 3) 品牌店 byline 链接（Visit the XXX Store）
+    byline = soup.select_one("#bylineInfo")
+    if byline is not None:
+        href = str(byline.get("href") or "")
+        if href and not out["store_url"]:
+            out["store_url"] = urljoin(base_url, href) if base_url else href
+        if not out["store_name"] and brand:
+            out["store_name"] = brand
+            out["kind"] = "品牌"
+    if out["store_name"] and not out["kind"]:
+        out["kind"] = "品牌" if out["store_name"] == brand else "店铺"
+    return out
+
+
 def _product_url_from_card(card: BeautifulSoup, asin: str, base_url: str) -> str:
     """商品详情页链接：优先 /dp/ASIN（含 ssps 链接里 url= 解出的 dp），否则用 ASIN 拼规范链接。"""
     for a in card.select('a[href*="/dp/"]'):
@@ -409,6 +472,7 @@ class AmazonCrawler(BaseCrawler):
                 time.sleep(2.0)  # 中转页自带 meta refresh 5s，这里短等
             if round_no == self.MAX_RETRIES - 1:
                 return [], "多次重试仍返回验证中转页 / 空壳页，未解析到商品卡片"
+            self._renew_client()  # 换一条连接 / 出口再试，避免同一节点连续返回中转页
             self._delay()
 
         soup = BeautifulSoup(html, "html.parser")
@@ -501,6 +565,30 @@ class AmazonCrawler(BaseCrawler):
             return "", self.last_error
         return brand, ""
 
+    def fetch_store_clue(self, asin: str, marketplace: str = "US") -> tuple[dict[str, str], str]:
+        """从商品详情页取品牌 / 店铺线索。返回 (线索 dict, 错误原因)。
+
+        字段：brand / store_name / store_url / kind。详情页约 2MB、单条约 3s，
+        调用方需控制数量与并发（见 ResearchTools._fetch_supplier_clues）。
+        """
+        asin = (asin or "").strip().upper()
+        if not asin:
+            return {}, "缺少 ASIN"
+        domain = MARKETPLACES.get(marketplace, MARKETPLACES["US"])["domain"]
+        base_url = f"https://www.amazon.{domain}"
+        self._cookies = {"i18n-prefs": MARKET_CURRENCY.get(marketplace, "USD")}
+        html = self._request_short(f"{base_url}/dp/{asin}")
+        if not html:
+            return {}, self.last_error or "详情页请求失败"
+        if is_verification_html(html):
+            self.last_error = "详情页返回验证页（疑似验证码 / 浏览器能力验证），未尝试绕过"
+            return {}, self.last_error
+        clue = parse_store_from_detail(html, base_url=base_url)
+        if not clue.get("store_name") and not clue.get("brand"):
+            self.last_error = "详情页未解析到品牌或店铺字段"
+            return {}, self.last_error
+        return clue, ""
+
     def fetch_reviews(self, asin: str, marketplace: str = "US", limit: int = 20) -> tuple[list[dict], str]:
         """尝试抓取商品评论页；多数情况下会被登录 / 验证码拦截，失败返回空。"""
         domain = MARKETPLACES.get(marketplace, MARKETPLACES["US"])["domain"]
@@ -528,58 +616,6 @@ class AmazonCrawler(BaseCrawler):
             self.last_error = "评论页未解析到评论（可能需要登录、被验证拦截或页面结构变化）"
             return [], self.last_error
         return out, ""
-
-
-class SupplierCrawler(BaseCrawler):
-    """1688 / Alibaba 供应商搜索：遇到反爬拦截页立即停止，不绕过。
-
-    2026-12-26 用户确认：Alibaba / 1688 本身有反爬机制，不处理、不绕过、不换源；
-    失败只保留明确错误原因，由 tools 层降级演示供应商数据并标注 Low 置信度。
-    """
-
-    def search(self, keyword: str, platform: str = "1688", limit: int = 10) -> tuple[list[dict], str]:
-        if platform.lower() == "alibaba":
-            url = f"https://www.alibaba.com/trade/search?SearchText={quote_plus(keyword)}"
-        else:
-            url = f"https://s.1688.com/selloffer/offer_search.htm?keywords={quote_plus(keyword)}"
-        html = self.request_text(url)
-        if not html:
-            return [], self.last_error or "请求失败"
-        lowered = html.lower()
-        if "punish" in lowered or "captcha" in lowered or "验证码" in html or "滑动验证" in html:
-            return [], "平台返回反爬拦截 / 验证页，未尝试绕过"
-        if len(html) < 20_000 and "window.location" in lowered and "offer-item" not in lowered:
-            # 实测 1688：HTTP 200 但只有约 5KB 的 window.location 跳转脚本（登录 / 拦截），没有商品卡片
-            self.last_error = "1688 返回登录 / 跳转空壳页（需登录或被反爬拦截），未尝试绕过"
-            return [], self.last_error
-        soup = BeautifulSoup(html, "html.parser")
-        cards = soup.select("div.offer-item, div[data-h5-type='offerCard'], div.sm-offer-item")
-        out: list[dict] = []
-        for i, card in enumerate(cards[: limit * 2], 1):
-            title_node = card.select_one(".title, .offer-title, h3, h4")
-            price_node = card.select_one(".price, .offer-price, strong")
-            if not title_node or not price_node:
-                continue
-            price = _parse_price(price_node.get_text(" ", strip=True))
-            if price is None:
-                continue
-            link_node = card.select_one("a[href]")
-            href = str(link_node["href"]) if link_node and link_node.get("href") else ""
-            if href.startswith("//"):
-                href = "https:" + href
-            out.append({
-                "name": title_node.get_text(" ", strip=True)[:60],
-                "platform": "Alibaba" if platform.lower() == "alibaba" else "1688",
-                "price": price,
-                "min_order_qty": 1,
-                "store_rating": 4.5,
-                "total_revenue": 0.0,
-                "contact_info": "页面未提供（请点链接查看）",
-                "product_url": href,
-            })
-        if not out:
-            return [], "页面已返回但未解析到供应商卡片（结构变化或需登录）"
-        return out[:limit], ""
 
 
 # ---------------- Google Trends（复用 google_trends_demo.py 的算法） ----------------

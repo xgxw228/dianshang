@@ -127,14 +127,12 @@ def _sec_summary(ctx: dict[str, Any]) -> str:
         facts.append(f"趋势{trend['direction_label']}（{trend['growth']}%）{low_tag}")
     if profit:
         facts.append(f"利润率 {profit['profit_margin']}%")
-    if suppliers and suppliers.get("suppliers"):
-        facts.append(f"首选货源 ¥{suppliers['suppliers'][0]['price']:g}（{suppliers['suppliers'][0]['name']}）")
+    if suppliers and suppliers.get("clues"):
+        clues = suppliers["clues"]
+        facts.append(f"品牌 / 店铺线索 {suppliers.get('count', len(clues))} 条（{clues[0].get('name', '')} 等）")
     if facts:
         lines.append("- 关键数字：" + "；".join(facts) + "。")
 
-    demo = _demo_stages(ctx)
-    if demo:
-        lines.append(f"- **数据性质提示：本报告在 {('、'.join(demo))} 使用了演示兜底数据，仅用于演示链路，不得作为真实决策依据。**")
     lines.append("")
 
     ev_rows = []
@@ -237,7 +235,7 @@ def _sec_competitor(ctx: dict[str, Any]) -> str:
     if comp.get("avg_rating") is not None:
         rows.append(_evidence_row(ctx, key, f"竞品平均评分 {comp['avg_rating']}", f"{comp['competitor_count']} 个竞品的评分均值"))
     rows.append(_evidence_row(ctx, key, f"竞品数量 {comp['competitor_count']} 个（按预估销量降序前 N）",
-                              "预估月销：演示数据按 BSR 估算，真实数据按评论数 × 2.5 估算"))
+                              "预估月销按评论数 × 2.5 估算（代理指标）"))
     detail = _table(
         ["ASIN", "标题", f"价格({comp_ccy})", "评分", "评论数", "BSR", "预估月销", "Listing 质量分"],
         [[c["asin"], c["title"][:60], c.get("price"), c.get("rating"), c["review_count"],
@@ -265,7 +263,7 @@ def _sec_profit(ctx: dict[str, Any]) -> str:
                             f"1 USD = {fx.get('rate'):g} {src} 近似换算（{rate_note}）")
         else:
             selling_desc = f"{src} 无静态汇率/配置汇率，未换算，回退默认售价（USD 口径）"
-    cost_basis = p.get("cost_basis") or "演示货源最低报价 ÷ 7.2（默认成本估算，非真实报价）"
+    cost_basis = p.get("cost_basis") or "默认成本估算（未录入真实采购报价，可在结果页输入真实成本重算）"
     items = [
         ["售价", p["selling_price"], selling_desc],
         ["成本价", p["cost_price"], cost_basis],
@@ -285,7 +283,7 @@ def _sec_profit(ctx: dict[str, Any]) -> str:
     )
     return ("## 五、利润测算\n\n" + table + "\n\n" + ev
             + "\n> 注：费率表为教学口径估算，非 Amazon 实时费率；非 USD 站点售价按该结果使用的汇率口径"
-              "（静态近似或 FX_RATES 配置，均非实时）换算成 USD 后代入。成本价为演示估算时不代表真实采购价。"
+              "（静态近似或 FX_RATES 配置，均非实时）换算成 USD 后代入。成本价为默认估算时不代表真实采购价。"
               "真实利润请按平台费用计算器复算。\n")
 
 
@@ -342,25 +340,24 @@ def _sec_supplier(ctx: dict[str, Any]) -> str:
     if _data(ctx, key) is None:
         return "## 八、供应商信息\n\n" + _missing_note(ctx, key, "供应商寻源") + "\n"
     sp = _data(ctx, key)
-    env = _env(ctx, key)
-    rows = []
-    if sp.get("suppliers"):
-        first = sp["suppliers"][0]
-        rows.append(_evidence_row(ctx, key, f"报价最低：¥{first['price']:g}（{first['name']}，MOQ {first['min_order_qty']}）",
-                                  f"报价区间 {sp['price_range']}，共 {sp['count']} 家，按价格升序"))
-        rows.append(_evidence_row(ctx, key, f"供应商 {sp['count']} 家（{sp['platform']}）",
-                                  "平台匹配结果；信誉评估取店铺评分与近 90 天成交额"))
+    clues = sp.get("clues") or []
+    if clues:
+        rows = [_evidence_row(
+            ctx, key, f"品牌 / 店铺线索 {sp.get('count', len(clues))} 条（按出现商品数降序）",
+            f"来自 Amazon 商品详情页（查看前 {sp.get('checked_products', 0)} 个商品）；仅含品牌 / 店铺名、链接与出现在哪些商品，不含报价、MOQ 与联系方式",
+        )]
+        detail = _table(
+            ["品牌 / 店铺", "类型", "Amazon 链接", "出现商品数", "出现在哪些商品（前 3 个）"],
+            [[c.get("name", ""), c.get("kind", ""), c.get("amazon_url", ""), c.get("count", 0),
+              "；".join((c.get("appear_in") or [])[:3])] for c in clues[:5]],
+        )
     else:
-        rows.append(_evidence_row(ctx, key, "无匹配供应商", "筛选条件下没有候选"))
-    detail = _table(
-        ["供应商", "平台", "价格", "最小起订量", "店铺评分", "近 90 天成交额", "链接"],
-        [[s["name"], s["platform"], s["price"], s["min_order_qty"], s["store_rating"],
-          f"{s['total_revenue']:,.0f}", s.get("product_url", "")] for s in sp["suppliers"][:5]],
-    )
-    demo_note = "\n> 注：以上为演示供应商数据，链接与联系方式均为演示，不可用于真实采购。\n" if env.get("is_demo") else "\n"
+        rows = [_evidence_row(ctx, key, "未取得品牌 / 店铺线索", "Amazon 商品详情页未解析到品牌 / 店铺字段，或商品列表不可用")]
+        detail = "（暂无品牌 / 店铺线索）"
     return ("## 八、供应商信息\n\n"
             + _table(["结论", "证据", "来源", "置信度", "数据更新时间"], rows)
-            + f"\n\n**供应商明细（前 5，按价格升序）**（币种：{sp.get('currency', 'CNY')}）\n\n" + detail + demo_note)
+            + "\n\n**品牌 / 店铺线索（前 5，按出现商品数降序）**\n\n" + detail
+            + "\n\n> 报价、MOQ、交期与联系方式不在 Amazon 商品页中：请询价后在「手动报价」录入真实报价，或在供应链计划中填写。\n")
 
 
 def _sec_score(ctx: dict[str, Any]) -> str:
@@ -397,12 +394,11 @@ def _sec_next_steps(ctx: dict[str, Any]) -> str:
             steps.append(f"谨慎推进：先补齐最弱维度「{score['score_breakdown'][weak]['label']}」的真实信息，再决定是否打样。")
         else:
             steps.append("暂缓投入：当前综合得分处于「不建议」区间，建议换品或重新评估。")
-    if suppliers and suppliers.get("suppliers"):
-        steps.append(f"对报价最低的 2–3 家供应商（如 {suppliers['suppliers'][0]['name']}）核验真实报价、起订量、交期与合规资质。")
+    if suppliers and suppliers.get("clues"):
+        first_name = suppliers["clues"][0].get("name", "")
+        steps.append(f"按 Amazon 品牌 / 店铺线索（如 {first_name}）核对货源：点线索链接查看店铺或品牌店，询价后手动录入真实报价与交期。")
     if profit:
         steps.append(f"打样后按真实成本复算利润：当前估算利润率 {profit['profit_margin']}%（目标 25%），重点核对头程、关税与 FBA 费用档位。")
-    if _demo_stages(ctx):
-        steps.append("本报告含演示兜底数据（" + "、".join(_demo_stages(ctx)) + "），关键结论请用真实抓取 / 人工调研复核后再决策。")
     steps.append("确认供应商与成本后，用「送入供应链计划」把可对应字段带入模块二，补齐交期 / 合规 / 库存 / 销量后再生成采购单。")
     return "## 十、下一步行动建议\n\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) + "\n"
 
@@ -495,7 +491,8 @@ def generate_report(ctx: dict[str, Any], llm: Optional[LLMClient] = None) -> dic
         "## 一、执行摘要\n## 二、市场概览\n## 三、趋势分析\n## 四、竞品分析\n## 五、利润测算\n"
         "## 六、关键词策略\n## 七、评论洞察\n## 八、供应商信息\n## 九、综合评分与建议\n## 十、下一步行动建议\n"
         "要求：每个结论用表格呈现，表格列必须包含：结论 | 证据 | 来源 | 置信度 | 数据更新时间；"
-        "演示兜底数据（is_demo=true）必须明确标注「演示数据」；趋势只按数据描述，禁止过度推断。"
+        "来源与置信度按 JSON 如实填写，不编造数字；供应商信息章节只写品牌 / 店铺线索，没有报价、MOQ、联系方式时不编造；"
+        "趋势只按数据描述，禁止过度推断。"
         "每个章节务必精炼（表格为主，全文控制在 2500 个汉字左右），必须把十个章节全部写完，不得省略或合并章节。"
     )
     try:

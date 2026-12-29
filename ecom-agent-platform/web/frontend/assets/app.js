@@ -452,7 +452,7 @@
     if (state.busy) return;
     state.busy = true;
     const btn = opts && opts.btn;
-    if (btn) btn.disabled = true;
+    if (btn) { btn.disabled = true; btn.classList.add('is-busy'); }
     setLoading(true, '处理中…');
     try {
       const res = await api('/api/action', { method: 'POST', body: JSON.stringify({ action: action, payload: payload || {} }) });
@@ -469,7 +469,7 @@
       showToast('error', '操作失败：' + e.message);
     } finally {
       state.busy = false;
-      if (btn) btn.disabled = false;
+      if (btn) { btn.disabled = false; btn.classList.remove('is-busy'); }
       setLoading(false);
     }
   }

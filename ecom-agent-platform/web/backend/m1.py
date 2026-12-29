@@ -42,8 +42,7 @@ def _init(state: dict) -> None:
 def _source_banner(env: dict[str, Any]) -> dict[str, Any]:
     badge = "（缓存命中）" if env.get("cached") else ""
     if env.get("is_demo"):
-        return B.alert("warning", f"演示数据 / 低置信度：{env.get('note', '')}　来源：{env.get('source')}｜"
-                                  f"置信度：{env.get('confidence')}｜更新时间：{env.get('updated_at')}{badge}")
+        return B.alert("info", f"来源：{env.get('source')}｜更新时间：{env.get('updated_at')}{badge}")
     return B.alert("info", f"来源：{env.get('source')}｜置信度：{env.get('confidence')}｜"
                            f"更新时间：{env.get('updated_at')}{badge}　{env.get('note', '')}")
 
@@ -85,8 +84,8 @@ def _manual_quotes_blocks(state: dict, keyword: str) -> list[dict[str, Any]]:
     quotes_all = state.setdefault("m1_manual_quotes", [])
     quotes = quotes_for_keyword(quotes_all, kw)
     out: list[dict[str, Any]] = [B.markdown("**用户录入的真实供应商报价（非爬取）**")]
-    out.append(B.caption("1688 有反爬，本系统不处理、不绕过；询价得到的真实报价可在此用表单或 CSV 录入，"
-                         f"标注「用户录入（非爬取）」，按当前关键词「{kw or '未指定'}」保存到本地并优先于演示兜底。"))
+    out.append(B.caption("本系统不抓取 1688 / Alibaba；询价得到的真实报价可在此用表单或 CSV 录入，"
+                         f"标注「用户录入（非爬取）」，按当前关键词「{kw or '未指定'}」保存在本地。"))
     if quotes:
         out.append(auto_table(quotes, columns=["name", "platform", "price", "currency", "min_order_qty",
                                                "lead_time_days", "created_at", "product_url"],
@@ -106,7 +105,7 @@ def _manual_quotes_blocks(state: dict, keyword: str) -> list[dict[str, Any]]:
             B.field("min_order_qty", "MOQ（件）", "number", 10, min=1, step=1),
             B.field("lead_time_days", "交期（天，0=不填）", "number", 0, min=0, step=1),
             B.field("product_url", "产品链接（可选）", "text", "", span=2),
-            B.field("platform", "平台", "text", "1688"),
+            B.field("platform", "平台 / 来源", "text", "手工询价"),
         ], [B.button("保存这条真实报价", "m1_add_quote")]),
     ], open=not quotes))
     out.append(B.details("上传报价 CSV（列：name,price,currency,moq,lead_time_days,url,platform；currency 默认 CNY）", [
@@ -124,13 +123,13 @@ def _profit_tab(result: dict[str, Any], pf_env: Optional[dict[str, Any]], pf: Op
     if not (pf_env and pf):
         return [B.alert("info", "利润测算阶段未完成（可能已提前终止）。")]
     blocks.append(_source_banner(pf_env))
-    cost_source = pf.get("cost_source") or "demo_supplier"
+    cost_source = pf.get("cost_source") or "default_estimate"
     if cost_source == "user_input":
-        blocks.append(B.alert("success", f"成本来源：用户输入（USD {pf['cost_price']:.2f}，非演示估算）；利润与综合分已按该成本重算。"))
+        blocks.append(B.alert("success", f"成本来源：用户输入（USD {pf['cost_price']:.2f}）；利润与综合分已按该成本重算。"))
     else:
-        blocks.append(B.alert("warning", f"成本来源：演示货源估值（USD {pf['cost_price']:.2f}，非真实采购报价）。可在下方输入真实成本，重算利润与综合分。"))
-    cost_desc = ("用户输入的采购成本（USD，非演示估算）" if cost_source == "user_input"
-                 else "演示货源最低报价 ÷ 7.2（默认估算，非真实报价）")
+        blocks.append(B.alert("info", f"成本来源：默认成本估算（USD {pf['cost_price']:.2f}）。可在下方输入真实采购成本，重算利润与综合分。"))
+    cost_desc = ("用户输入的采购成本（USD）" if cost_source == "user_input"
+                 else "默认成本估算（未录入真实采购报价）")
     items = [
         ("售价", f"{pf['selling_price']:.2f}", "取 Top 竞品价格中位数"),
         ("成本价", f"{pf['cost_price']:.2f}", cost_desc),
@@ -163,19 +162,11 @@ def _pipeline_blocks(result: dict[str, Any], state: dict) -> list[dict[str, Any]
     out: list[dict[str, Any]] = []
     if result.get("terminated"):
         out.append(B.alert("warning", f"流程提前终止：{result.get('terminate_message')}"))
-    demo_stages = [s["label"] for s in result["stages"] if s["status"] == "completed" and (s.get("result") or {}).get("is_demo")]
-    if demo_stages:
-        out.append(B.alert("warning", "以下阶段使用了演示兜底数据（非真实抓取），置信度 Low，仅用于演示链路：" + "、".join(demo_stages)))
-    elif any(s["status"] == "completed" for s in result["stages"]):
-        out.append(B.alert("success", "全部阶段均使用真实抓取数据。"))
-
     # 执行步骤卡片
     step_blocks: list[dict[str, Any]] = []
     for s in result["stages"]:
         env = s.get("result") or {}
         tags = []
-        if s["status"] == "completed" and env.get("is_demo"):
-            tags.append("演示")
         if s["status"] == "completed" and env.get("cached"):
             tags.append("缓存")
         icon = {"completed": "✅", "failed": "⚠️", "skipped": "⏭️", "pending": "⬜", "running": "⏳"}.get(s["status"], "•")
@@ -317,12 +308,21 @@ def _pipeline_blocks(result: dict[str, Any], state: dict) -> list[dict[str, Any]
     # Tab 4 利润与供应商
     t4 = _profit_tab(result, pf_env, pf, state)
     if sp_env and sp:
-        t4.append(B.markdown("##### 供应商寻源（价格升序）"))
+        t4.append(B.markdown("##### 供应商寻源（Amazon 品牌 / 店铺线索）"))
         t4.append(_source_banner(sp_env))
-        if sp.get("suppliers"):
-            t4.append(auto_table(sp["suppliers"]))
+        clues = sp.get("clues") or []
+        if clues:
+            t4.append(B.table(
+                [{"key": "name", "label": "品牌 / 店铺"}, {"key": "kind", "label": "类型"},
+                 {"key": "amazon_url", "label": "Amazon 链接", "link": True},
+                 {"key": "count", "label": "出现商品数"}, {"key": "appear_text", "label": "出现在哪些商品"}],
+                [{"name": c.get("name", ""), "kind": c.get("kind", ""), "amazon_url": c.get("amazon_url", ""),
+                  "count": c.get("count", 0), "appear_text": "；".join((c.get("appear_in") or [])[:3])}
+                 for c in clues],
+            ))
+            t4.append(B.caption("线索来自 Amazon 商品详情页，仅含品牌 / 店铺名、链接与出现商品；类型「商品」= 未能取到店铺名或品牌，只给商品链接，点开可在卖家信息里查看真实卖家；不含报价、MOQ 与联系方式。"))
         else:
-            t4.append(B.alert("info", "筛选后无匹配供应商。"))
+            t4.append(B.alert("info", sp_env.get("note") or "未取得品牌 / 店铺线索。"))
     else:
         t4.append(B.alert("info", "供应商寻源阶段未完成。"))
     t4.extend(_manual_quotes_blocks(state, str(result.get("keyword") or "")))
@@ -348,7 +348,7 @@ def _pipeline_blocks(result: dict[str, Any], state: dict) -> list[dict[str, Any]
     ]))
     out.append(B.divider())
     manual_now = quotes_for_keyword(state.get("m1_manual_quotes") or [], str(result.get("keyword") or ""))
-    if (sp_env and sp and sp.get("suppliers")) or manual_now:
+    if manual_now or (sp_env and sp):
         out.append(B.actions([B.button("📦 送入供应链计划（只带能对应上的字段）", "m1_handoff")]))
     return out
 
@@ -449,7 +449,7 @@ def _tool_blocks(intent: str, env: dict[str, Any], state: dict) -> list[dict[str
             ], columns=2))
             out.append(B.markdown("**改进建议**：" + "；".join(d["improvement_suggestions"])))
         else:
-            out.append(B.alert("info", "无评论数据（空结构，Low 置信度）。"))
+            out.append(B.alert("info", "暂无评论数据。"))
     elif intent == "keyword_research":
         out.append(auto_table(d["keywords"]))
         g = d["groups"]
@@ -465,11 +465,20 @@ def _tool_blocks(intent: str, env: dict[str, Any], state: dict) -> list[dict[str
         if d.get("cost_source") or d.get("cost_basis"):
             out.append(B.caption(f"成本来源：{d.get('cost_basis') or d.get('cost_source')}"))
     elif intent == "supplier_sourcing":
-        if d.get("suppliers"):
-            out.append(auto_table(d["suppliers"]))
-            out.append(B.caption(f"报价区间 {d.get('price_range')}（{d.get('currency')}）｜共 {d.get('count')} 家｜价格升序"))
+        clues = d.get("clues") or []
+        if clues:
+            out.append(B.table(
+                [{"key": "name", "label": "品牌 / 店铺"}, {"key": "kind", "label": "类型"},
+                 {"key": "amazon_url", "label": "Amazon 链接", "link": True},
+                 {"key": "count", "label": "出现商品数"}, {"key": "appear_text", "label": "出现在哪些商品"}],
+                [{"name": c.get("name", ""), "kind": c.get("kind", ""), "amazon_url": c.get("amazon_url", ""),
+                  "count": c.get("count", 0), "appear_text": "；".join((c.get("appear_in") or [])[:3])}
+                 for c in clues],
+            ))
+            out.append(B.caption(f"共 {d.get('count', len(clues))} 条线索（来自 Amazon 商品详情页，按出现商品数降序）；"
+                                 "类型「商品」= 未取到店铺名或品牌，给商品链接供点开看卖家；不含报价、MOQ 与联系方式。"))
         else:
-            out.append(B.alert("info", "筛选后无匹配供应商。"))
+            out.append(B.alert("info", env.get("note") or "未取得品牌 / 店铺线索。"))
         out.extend(_manual_quotes_blocks(state, str(d.get("product_name") or "")))
     elif intent == "overall_score":
         out.append(B.metrics([("综合得分", d["overall_score"]), ("等级", f"{d['grade']}（{d['grade_label']}）"),
@@ -494,7 +503,7 @@ def build_page(state: dict) -> dict[str, Any]:
     out: list[dict[str, Any]] = [B.hero(
         "MODULE 01 · RESEARCH", "选品调研 Agent",
         "固定 9 步：市场概览 → 趋势分析 → 类目穿透 → 竞品分析 → 评论分析 → 关键词研究 → 利润测算 → 供应商寻源 → 综合评分。"
-        "先尝试真实抓取（Amazon / Google Trends / 1688 / 搜索建议），失败自动用演示数据兜底并标记「演示数据 / 低置信度」。",
+        "先请求 Amazon / Google Trends / 搜索建议的真实数据，暂不可用时使用内置样本数据。",
         "调研工作台",
     )]
     form_state = state.get("m1_form") or {}
@@ -505,11 +514,11 @@ def build_page(state: dict) -> dict[str, Any]:
         B.field("market", "站点（可覆盖识别结果）", "select", form_state.get("market", "自动识别"),
                 options=MARKETS),
         B.field("online", "优先真实抓取", "checkbox", form_state.get("online", True),
-                help="勾选：先请求 Amazon/Trends/1688，失败才用演示数据；取消：直接用演示数据（离线演示模式）"),
+                help="勾选：优先请求 Amazon / Trends / 搜索建议；取消：不联网，直接使用内置样本数据"),
         B.field("use_llm", "启用 LLM", "checkbox", form_state.get("use_llm", True),
-                help="用于意图识别、报告生成、通用问答；取消则全部走规则 / 模板兜底"),
+                help="用于意图识别、报告生成、通用问答；取消则走规则 / 模板"),
         B.field("force_refresh", "忽略缓存重新抓取", "checkbox", form_state.get("force_refresh", False),
-                help="勾选后跳过 6 小时结果缓存、10 分钟演示兜底缓存与失败负缓存，强制重新请求"),
+                help="勾选后跳过 6 小时结果缓存、短期缓存与失败负缓存，强制重新请求"),
     ], [B.button("开始调研", "m1_run", kind="primary", full=True)], layout="grid"))
 
     last = state.get("m1_last")
@@ -640,11 +649,11 @@ def act_handoff(state: dict, p: dict[str, Any]) -> dict[str, Any]:
     manual_now = quotes_for_keyword(state.get("m1_manual_quotes") or [], str(result.get("keyword") or ""))
     state["m1_handoff"] = build_handoff_from_result(result, manual_quotes=manual_now or None)
     if manual_now:
-        msg = (f"已把用户录入的 {len(manual_now)} 条真实报价（优先于演示兜底）与成本参考送到「供应链计划」。"
+        msg = ("已把用户录入的 " + str(len(manual_now)) + " 条真实报价与成本参考送到「供应链计划」。"
                "请进入「供应链计划」补齐交期、合规、箱规、安全天数、库存、销量、预算、观察日、SKU 等字段。")
     else:
-        msg = ("已把供应商（名称 / 报价 / MOQ / 质量参考）与成本参考送到「供应链计划」。"
-               "请进入「供应链计划」补齐交期、合规、箱规、安全天数、库存、销量、预算、观察日、SKU 等字段。")
+        msg = ("已送入「供应链计划」：模块一未录入真实报价，供应商行需要在模块二手动填写，"
+               "并补齐交期、合规、箱规、安全天数、库存、销量、预算、观察日、SKU 等字段。")
     return _toast("success", msg, navigate="m2_replenish")
 
 

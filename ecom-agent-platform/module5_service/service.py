@@ -149,7 +149,7 @@ def metrics(data: dict[str, Any]) -> dict[str, Any]:
 def knowledge_index(knowledge_doc: dict[str, Any]) -> dict[str, Any]:
     chunks = kn.all_chunks(knowledge_doc)
     return {
-        "index_model": "本地确定性词法索引（离线演示）",
+        "index_model": "本地确定性词法索引（离线）",
         "dimension": "n/a（词法相似度代理向量相似度）",
         "sources": len({c.get("source") for c in chunks}),
         "chunks": len(chunks),
