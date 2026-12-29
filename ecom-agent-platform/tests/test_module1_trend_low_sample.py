@@ -1,11 +1,11 @@
-"""趋势低样本回归测试（2026-12-26）。
+"""趋势低样本回归测试（2026-12-26；2026-12-29 起趋势下行不再提前终止）。
 
 背景：小语种 / 小众关键词的 Google Trends 月度序列大量月份为 0（实测 13 个月度点只有 7 个非零，
-非零占比 53.8%），前后半段均值对比会把单个非零点放大成「down / up」，且 down 触发整条调研提前终止。
+非零占比 53.8%），前后半段均值对比会把单个非零点放大成「down / up」。
 口径：非零月份占比 < 60%（TREND_LOW_SAMPLE_NONZERO_RATIO）判为低样本：
 - 标记 low_sample / nonzero_points / point_count / nonzero_ratio，置信度降为 Low；
 - 方向仍照算但仅作参考（报告 / 界面标「低样本，仅参考」）；
-- pipeline 不据此触发「趋势下行」提前终止；样本充足时的 down 仍照旧终止。
+- 趋势下行（无论样本是否充足）都不提前终止整条调研：9 个阶段全部执行，趋势维度按 20 分计入综合评分。
 """
 from __future__ import annotations
 
@@ -157,7 +157,7 @@ class ToolsLowSampleTest(unittest.TestCase):
         self.assertEqual(d["point_count"], 13)
         self.assertEqual(d["nonzero_ratio"], 0.538)
         self.assertIn("低样本", env["note"])
-        self.assertIn("不触发", env["note"])
+        self.assertIn("方向仅作参考", env["note"])
 
     def test_dense_down_stays_medium_and_not_low_sample(self):
         dense = [60, 58, 55, 52, 50, 48, 45, 40, 35, 30, 25, 20]
@@ -182,12 +182,12 @@ class _SparseDownTrendTools(ResearchTools):
         env["is_demo"] = False
         env["confidence"] = CONF_LOW
         env["source"] = "测试注入低样本趋势"
-        env["note"] = "低样本：方向仅作参考，不触发「趋势下行」提前终止。"
+        env["note"] = "低样本：方向仅作参考、置信度 Low。"
         return env
 
 
 class _DenseDownTrendTools(ResearchTools):
-    """同链路但样本充足的下行趋势（13 点全非零），用于确认仍会提前终止。"""
+    """同链路但样本充足的下行趋势（13 点全非零），用于确认同样不提前终止。"""
 
     def __init__(self):
         super().__init__(online=False)
@@ -214,17 +214,21 @@ class PipelineLowSampleTest(unittest.TestCase):
         trend_stage = {s["key"]: s for s in res["stages"]}["trend_analysis"]
         self.assertIn("低样本", trend_stage["summary"])
         self.assertIn("方向仅参考", trend_stage["summary"])
-        self.assertIn("不触发提前终止", trend_stage["summary"])
         self.assertIn("低样本", res["report"])
         self.assertIn("【低样本，仅参考】", res["report"])
-        self.assertIn("不触发", res["report"])
+        self.assertIn("方向仅作参考", res["report"])
+        self.assertNotIn("提前终止", res["report"])
         # 方向本身仍如实保留，不篡改为 stable
         self.assertEqual(trend_stage["result"]["data"]["direction"], "down")
 
-    def test_dense_down_still_terminates(self):
+    def test_dense_down_does_not_terminate(self):
         res = run_pipeline("宠物饮水机", "US", tools=_DenseDownTrendTools(), use_llm_report=False)
-        self.assertTrue(res["terminated"])
-        self.assertEqual(res["terminate_reason"], "trend_down")
+        self.assertFalse(res["terminated"])
+        self.assertIsNone(res["terminate_reason"])
+        statuses = {s["key"]: s["status"] for s in res["stages"]}
+        self.assertEqual(set(statuses.values()), {"completed"}, statuses)
+        self.assertEqual(res["score"]["score_breakdown"]["trend"]["score"], 20.0)
+        self.assertIn("趋势方向为下行", res["report"])
 
     def test_report_trend_section_shows_sample_quality(self):
         tools = _SparseDownTrendTools()
@@ -240,7 +244,8 @@ class PipelineLowSampleTest(unittest.TestCase):
         self.assertIn("样本质量：低样本", md)
         self.assertIn("7/13 个月度点非零", md)
         self.assertIn("53.8%", md)
-        self.assertIn("不触发", md)
+        self.assertIn("方向仅作参考", md)
+        self.assertNotIn("提前终止", md)
 
 
 if __name__ == "__main__":

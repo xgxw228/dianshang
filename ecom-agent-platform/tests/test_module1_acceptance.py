@@ -148,6 +148,9 @@ class TestIntent(unittest.TestCase):
             "宠物饮水机 类目": ("category", "宠物饮水机", "US"),
             "宠物饮水机 综合评分": ("score", "宠物饮水机", "US"),
             "宠物饮水机 日本站 趋势": ("trend", "宠物饮水机", "JP"),
+            "无人机": ("full_pipeline", "无人机", "US"),
+            "无人机选品": ("full_pipeline", "无人机", "US"),
+            "帮我看看猫砂这个品类": ("full_pipeline", "猫砂", "US"),
         }
         for text, (intent, keyword, market) in cases.items():
             rec = rule_recognize(text)
@@ -174,33 +177,36 @@ class TestIntent(unittest.TestCase):
     def test_llm_json_parsed_with_fences(self):
         self.assertEqual(parse_json_object('```json\n{"intent":"trend","keyword":"猫砂"}\n```')["intent"], "trend")
 
-    def test_llm_recognition_success(self):
-        llm = FakeLLM(['{"intent":"full_pipeline","keyword":"猫砂","marketplace":"UK","additional_params":{}}'])
-        rec = recognize_intent("帮我看看猫砂这个品类", llm)
-        self.assertEqual(rec["method"], "llm")
+    def test_intent_recognition_never_calls_llm(self):
+        # 规则优先：即使配置了 LLM，意图识别也不调用它，避免被判成通用问答而跳过抓取
+        llm = FakeLLM(['{"intent":"qna","keyword":"无人机"}'])
+        rec = recognize_intent("无人机", llm)
+        self.assertEqual(rec["method"], "rule")
         self.assertEqual(rec["intent"], "full_pipeline")
-        self.assertEqual(rec["keyword"], "猫砂")
-        self.assertEqual(rec["marketplace"], "UK")
+        self.assertEqual(rec["keyword"], "无人机")
+        self.assertEqual(llm.calls, [])
 
-    def test_llm_parse_failure_falls_back_to_rule(self):
-        llm = FakeLLM(["抱歉，我无法输出 JSON"])
+    def test_rule_hit_never_calls_llm(self):
+        llm = FakeLLM(['{"intent":"qna","keyword":"x"}'])
         rec = recognize_intent("宠物饮水机 趋势", llm)
-        self.assertEqual(rec["method"], "rule")
         self.assertEqual(rec["intent"], "trend")
-        self.assertTrue(rec["llm_error"].startswith("ValueError"))
-
-    def test_llm_invalid_intent_falls_back(self):
-        llm = FakeLLM(['{"intent":"unknown_x","keyword":"x"}'])
-        rec = recognize_intent("宠物饮水机 趋势", llm)
         self.assertEqual(rec["method"], "rule")
-        self.assertEqual(rec["intent"], "trend")
+        self.assertEqual(llm.calls, [])
 
-    def test_llm_network_error_falls_back(self):
-        llm = FakeLLM([LLMError("HTTP 500")])
-        rec = recognize_intent("宠物饮水机 供应商", llm)
-        self.assertEqual(rec["method"], "rule")
-        self.assertEqual(rec["intent"], "supplier")
-        self.assertIn("LLMError", rec["llm_error"])
+    def test_question_stays_qna_even_with_llm(self):
+        llm = FakeLLM(['{"intent":"full_pipeline","keyword":"无人机"}'])
+        rec = recognize_intent("无人机怎么选", llm)
+        self.assertEqual(rec["intent"], "qna")
+        self.assertEqual(llm.calls, [])
+
+    def test_qna_llm_answer_used_for_method_question(self):
+        tools = ResearchTools(online=False)
+        llm = FakeLLM(["选品先看需求，再看竞争与利润。"])
+        out = route("怎么选品", tools=tools, llm=llm, use_llm=True)
+        self.assertEqual(out["path"], "qna")
+        self.assertEqual(out["result"]["method"], "llm")
+        self.assertEqual(out["result"]["answer"], "选品先看需求，再看竞争与利润。")
+        self.assertEqual(len(llm.calls), 1)
 
 
 class TestTools(unittest.TestCase):
@@ -262,6 +268,17 @@ class TestTools(unittest.TestCase):
         self.assertEqual(env["data"]["clues"], [])
         self.assertEqual(env["data"]["count"], 0)
         self.assertIn("未取得品牌 / 店铺线索", env["note"])
+
+    def test_supplier_ignores_sample_products(self):
+        tools = ResearchTools(online=False)
+        sample = [{"asin": "B0D5153D46", "title": "无人机 静音大容量 台式 第2代", "brand": "CleanPet",
+                   "product_url": "https://www.amazon.com/dp/B0D5153D46"}]
+        env = tools.supplier_sourcing("无人机", "US", products=sample, products_is_demo=True)
+        self.assertEqual(env["data"]["clues"], [])
+        self.assertEqual(env["data"]["count"], 0)
+        self.assertIn("内置样本数据", env["note"])
+        self.assertIn("不据此生成", env["note"])
+        self.assertNotIn("/dp/", str(env["data"]))
 
     def test_supplier_clues_aggregated_from_amazon_products(self):
         tools = ResearchTools(online=False)
@@ -340,6 +357,20 @@ class TestTools(unittest.TestCase):
         self.assertTrue(d["improvement_suggestions"])
         self.assertTrue(d["top_praise_points"])
 
+    def test_review_fallback_generated_for_current_keyword(self):
+        env = self.tools.review_analysis(["B0TEST0001", "B0TEST0002"], keyword="无人机")
+        d = env["data"]
+        self.assertTrue(env["is_demo"])
+        texts = [x["text"] for x in d["sample_reviews"]]
+        self.assertTrue(texts)
+        self.assertTrue(all("无人机" in t for t in texts))
+        joined = "".join(texts)
+        for bad in ("宠物", "水泵", "出水口", "饮水机"):
+            self.assertNotIn(bad, joined)
+        # 生成评论仍能被关键词词库识别为正 / 负面要点
+        self.assertTrue(d["top_praise_points"])
+        self.assertTrue(d["top_pain_points"])
+
     def test_category_penetration_root_and_drilldown(self):
         root = self.tools.category_penetration("", depth=1)
         self.assertEqual(len(root["data"]["tree"]), 3)
@@ -417,6 +448,10 @@ class TestPipeline(unittest.TestCase):
         comp_asins = stages["competitor_analysis"]["result"]["data"]["asins"][:5]
         review_asins = stages["review_analysis"]["result"]["data"]["asins"]
         self.assertEqual(review_asins, comp_asins)
+        # 评论兜底按当前调研关键词生成，不套用固定品类的词句
+        sample_text = " ".join(x["text"] for x in stages["review_analysis"]["result"]["data"]["sample_reviews"])
+        self.assertIn("宠物饮水机", sample_text)
+        self.assertNotIn("水泵", sample_text)
 
     def test_acc007_report_sections_and_evidence_fields(self):
         report = self.result["report"]
@@ -459,18 +494,33 @@ class TestPipeline(unittest.TestCase):
         self.assertTrue(score["dimension_evidence"]["trend"]["missing"])
         self.assertIn("按中性", stages["overall_score"]["result"]["note"])
 
-    def test_trend_down_early_termination(self):
+    def test_trend_down_continues_and_keeps_low_trend_score(self):
         res = run_pipeline("宠物饮水机", "US", tools=DownTrendTools(), use_llm_report=False)
-        self.assertTrue(res["terminated"])
-        self.assertEqual(res["terminate_reason"], "trend_down")
+        self.assertFalse(res["terminated"])
+        self.assertIsNone(res["terminate_reason"])
         statuses = {s["key"]: s["status"] for s in res["stages"]}
-        self.assertEqual(statuses["market_overview"], "completed")
-        self.assertEqual(statuses["trend_analysis"], "completed")
-        for k in ("category_penetration", "competitor_analysis", "review_analysis", "keyword_research",
-                  "profit_calculation", "supplier_sourcing", "overall_score"):
-            self.assertEqual(statuses[k], "skipped", k)
-        self.assertIsNone(res["score"])
-        self.assertIn("提前终止", res["report"])
+        self.assertEqual(set(statuses.values()), {"completed"}, statuses)
+        self.assertIsNotNone(res["score"])
+        self.assertEqual(res["score"]["score_breakdown"]["trend"]["score"], 20.0)
+        self.assertNotIn("提前终止", res["report"])
+        self.assertIn("趋势下行", res["report"])
+        self.assertIn("趋势方向为下行", res["report"])
+
+    def test_pipeline_skips_supplier_clues_when_competitors_are_sample(self):
+        # 离线工具：竞品阶段只能用内置样本 → 供应商阶段不得由样本 ASIN 生成线索 / 链接
+        res = run_pipeline("宠物饮水机", "US", tools=ResearchTools(online=False), use_llm_report=False)
+        stages = {s["key"]: s for s in res["stages"]}
+        sup_stage = stages["supplier_sourcing"]
+        self.assertEqual(sup_stage["status"], "completed")
+        self.assertEqual(sup_stage["result"]["data"]["clues"], [])
+        self.assertIn("内置样本数据", sup_stage["result"]["note"])
+        self.assertNotIn("amazon.com/dp/", str(sup_stage["result"]["data"]))
+        self.assertIn("未取得品牌 / 店铺线索", res["report"])
+        self.assertIn("内置样本数据", res["report"])
+        self.assertNotIn("amazon.com/dp/", res["report"])
+        score = stages["overall_score"]["result"]["data"]
+        self.assertEqual(score["score_breakdown"]["supply"]["score"], 50.0)
+        self.assertTrue(score["dimension_evidence"]["supply"]["missing"])
 
     def test_profit_below_target_early_termination(self):
         res = run_pipeline("宠物饮水机", "US", tools=ResearchTools(online=False),

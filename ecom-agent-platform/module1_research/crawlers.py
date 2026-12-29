@@ -663,7 +663,7 @@ def trend_sample_stats(values: list[float]) -> dict[str, Any]:
 
     低样本的典型来源：小语种 / 小众关键词在 Google Trends 里大部分月份热度为 0，只零星几个点非零；
     此时前后半段均值对比（compute_direction）极易被单个非零点拉成 up/down，方向不稳定，
-    因此只标注、不作为「趋势下行」提前终止的依据。
+    因此只标注低样本、置信度 Low，方向仅作参考。
     """
     clean = [float(v) for v in values if v is not None]
     total = len(clean)

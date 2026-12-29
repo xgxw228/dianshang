@@ -91,7 +91,7 @@ MARKET_CURRENCY = {"US": "USD", "UK": "GBP", "DE": "EUR", "JP": "JPY", "CA": "CA
 CURRENCY_SYMBOLS = {"USD": "$", "CNY": "¥", "GBP": "£", "EUR": "€", "JPY": "¥", "CAD": "CA$", "AUD": "A$"}
 
 # 趋势低样本阈值：月度点中「非零月份」占比低于此值判为低样本（例：13 个点只有 7 个非零 = 53.8%）。
-# 低样本时方向仅作参考、置信度 Low，且不触发「趋势下行」提前终止（阈值取值与口径见 2026-12-26 记录）。
+# 低样本时方向仅作参考、置信度 Low（阈值取值与口径见 2026-12-26 记录）。
 TREND_LOW_SAMPLE_NONZERO_RATIO = 0.6
 
 

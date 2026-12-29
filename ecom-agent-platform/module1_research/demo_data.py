@@ -68,29 +68,29 @@ CATEGORY_TREE: list[dict[str, Any]] = [
     },
 ]
 
-# ---------------- 演示评论词表 ----------------
+# ---------------- 示例评论词表（按当前品类关键词生成，不绑定具体品类） ----------------
 
 PRAISE_TEMPLATES = [
-    "用了两周，{p}，宠物很喜欢",
-    "{p}，比之前买的强多了",
-    "安装很简单，{p}，性价比不错",
-    "做工扎实，{p}，推荐",
-    "{p}，客服也耐心，会回购",
+    "{kw}用了两周，{p}，整体满意",
+    "收到的{kw}，{p}",
+    "对比了几家才买的{kw}，{p}",
+    "{kw}用了一周，{p}，会回购",
+    "这次买的{kw}，{p}",
 ]
 PRAISE_PHRASES = [
-    "静音效果很好", "很好清洗", "不漏水", "质量不错", "安装简单",
-    "宠物很爱喝", "容量够大", "省电", "外观好看", "出水顺畅",
+    "质量好", "做工扎实", "用起来很顺手", "性价比高",
+    "和描述一致", "整体很满意", "比之前买的好用", "包装很用心",
 ]
 PAIN_TEMPLATES = [
-    "用了几天就{p}，有点失望",
-    "刚收到就发现{p}，退货麻烦",
-    "{p}，而且客服回复很慢",
-    "用了不到一个月就{p}，质量一般",
-    "{p}，家里猫都不敢靠近",
+    "{kw}用了几天，{p}，有点失望",
+    "收到的{kw}，{p}，退货麻烦",
+    "{kw}用了不到一个月，{p}，不太推荐",
+    "整体一般，{kw}{p}",
+    "这次买的{kw}，{p}，不会回购",
 ]
 PAIN_PHRASES = [
-    "漏水", "噪音大", "难清洗", "容易坏", "水泵不工作",
-    "水量小", "有异味", "滤芯贵", "电源线太短", "出水口堵塞",
+    "有瑕疵", "容易坏", "噪音大", "有异味", "做工粗糙",
+    "和描述不符", "用起来不顺手", "有划痕", "配件不齐",
 ]
 
 # 评论关键词兜底词库（中英文），用于摘要
@@ -105,6 +105,14 @@ PRAISE_KEYWORDS = {
     "省电": "省电", "energy": "省电",
     "好看": "外观好看", "cute": "外观好看",
     "出水顺畅": "出水顺畅", "smooth": "出水顺畅",
+    # 通用词（各品类都适用）
+    "做工": "做工扎实", "扎实": "做工扎实",
+    "顺手": "使用顺手",
+    "性价比": "性价比高",
+    "描述一致": "与描述一致", "描述相符": "与描述一致",
+    "满意": "整体满意",
+    "比之前买的好用": "比之前好用",
+    "包装很用心": "包装用心",
 }
 PAIN_KEYWORDS = {
     "漏水": "漏水", "leak": "漏水", "leaking": "漏水",
@@ -117,18 +125,32 @@ PAIN_KEYWORDS = {
     "滤芯": "滤芯贵", "filter": "滤芯贵",
     "电源线": "电源线太短", "short cord": "电源线太短",
     "堵塞": "出水口堵塞", "clog": "出水口堵塞",
+    # 通用词（各品类都适用）
+    "瑕疵": "有瑕疵",
+    "做工粗糙": "做工粗糙",
+    "不符": "与描述不符",
+    "不顺手": "使用不顺手",
+    "划痕": "有划痕",
+    "配件不齐": "配件不齐",
 }
 PAIN_ADVICE = {
-    "漏水": "加强密封圈来料检验与装配防水测试",
-    "噪音大": "改用悬浮减震水泵并标注实测分贝",
-    "难清洗": "改为快拆结构、减少死角并附清洗刷",
-    "容易坏": "提高水泵寿命抽检标准，明确质保条款",
+    "漏水": "加强密封与防水检验，明确适用场景与质保条款",
+    "噪音大": "定位噪声来源并优化结构，详情页标注实测噪音水平",
+    "难清洗": "改为快拆结构并附清洗工具，减少清洁死角",
+    "容易坏": "提高关键部件寿命抽检标准，明确质保条款",
     "水泵不工作": "核查水泵供应商批次一致性与老化测试",
     "水量小": "优化出水口口径与水泵扬程匹配",
-    "有异味": "更换食品级水箱材质并增加除味工艺",
+    "有异味": "排查原材料与包装气味来源并增加除味工艺",
     "滤芯贵": "设计可换通用滤材，降低后期耗材成本",
-    "电源线太短": "加长电源线或改为 USB 供电",
+    "电源线太短": "加长电源线或提供更长线材可选",
     "出水口堵塞": "增加可拆洗过滤网与防堵结构",
+    # 通用词
+    "有瑕疵": "加强出货前外观全检与包装防护，降低瑕疵率",
+    "做工粗糙": "明确装配与外观工艺标准，加强来料及成品检验",
+    "与描述不符": "按详情页描述逐项核对实物，避免图文不一致",
+    "使用不顺手": "优化使用说明与结构设计，收集小批试用反馈",
+    "有划痕": "改进包装与运输防护，出厂前增加外观检查",
+    "配件不齐": "出货前按包装清单逐项核对配件，补齐缺件",
 }
 
 
@@ -214,7 +236,7 @@ def demo_trend(keyword: str, marketplace: str = "US", timeframe: str = "12m") ->
         return values
 
     values = build(drift=rng.uniform(0.4, 1.3))
-    # 兜底演示只用于演示主链路：若算出下行，改用温和上升/稳定，避免整条链路被演示数据触发终止
+    # 内置月度序列只作链路样本：固定给温和上升 / 稳定走势，避免随机种子带出单向下行（真实抓取仍按原值判方向）
     from module1_research.crawlers import compute_direction, compute_growth, compute_peak_months
 
     if compute_direction(values) == "down":
@@ -239,30 +261,42 @@ def demo_trend(keyword: str, marketplace: str = "US", timeframe: str = "12m") ->
     }
 
 
-# ---------------- 评论（演示） ----------------
+# ---------------- 评论（示例：按当前品类关键词生成） ----------------
 
-def demo_reviews(asins: list[str], max_reviews: int = 50) -> list[dict[str, Any]]:
+def _kw_subject(keyword: str) -> str:
+    """把品类关键词放进句子里；英文词后补一个空格，中文直接相接，空关键词用「这款」。"""
+    kw = (keyword or "").strip() or "这款"
+    return kw + (" " if all(ord(c) < 128 for c in kw) else "")
+
+
+def demo_reviews(asins: list[str], max_reviews: int = 50, keyword: str = "") -> list[dict[str, Any]]:
     if not asins:
         return []
-    rng = _seed_rng("reviews", *asins)
+    rng = _seed_rng("reviews", keyword, *asins)
+    kw = _kw_subject(keyword)
     out: list[dict[str, Any]] = []
     for i in range(max_reviews):
         star = rng.choices([1, 2, 3, 4, 5], weights=[8, 10, 12, 25, 45], k=1)[0]
         asin = rng.choice(asins)
         if star >= 4:
-            text = rng.choice(PRAISE_TEMPLATES).format(p=rng.choice(PRAISE_PHRASES))
+            text = rng.choice(PRAISE_TEMPLATES).format(kw=kw, p=rng.choice(PRAISE_PHRASES))
             if rng.random() < 0.5:
-                text += "，" + rng.choice(PRAISE_PHRASES)
+                extra = rng.choice(PRAISE_PHRASES)
+                if extra not in text:
+                    text += "，" + extra
         elif star == 3:
             text = rng.choice([
-                "整体一般，{p}，但{p2}".format(p=rng.choice(PRAISE_PHRASES), p2=rng.choice(PAIN_PHRASES)),
-                "凑合用，价格还算便宜，{p}".format(p=rng.choice(PAIN_PHRASES)),
-                "中规中矩，没有特别惊艳",
+                "整体一般，{kw}{p}，但{p2}".format(kw=kw, p=rng.choice(PAIN_PHRASES), p2=rng.choice(PRAISE_PHRASES)),
+                "凑合用，{kw}{p}，价格还算便宜".format(kw=kw, p=rng.choice(PAIN_PHRASES)),
+                "{kw}中规中矩，{p}".format(kw=kw, p=rng.choice(PRAISE_PHRASES)),
             ])
         else:
-            text = rng.choice(PAIN_TEMPLATES).format(p=rng.choice(PAIN_PHRASES))
+            text = rng.choice(PAIN_TEMPLATES).format(kw=kw, p=rng.choice(PAIN_PHRASES))
             if rng.random() < 0.4:
-                text += "，" + rng.choice(PAIN_PHRASES)
+                extra = rng.choice(PAIN_PHRASES)
+                if extra not in text:
+                    text += "，" + extra
+        text = text.replace(" ，", "，")
         out.append({
             "asin": asin,
             "rating": float(star),

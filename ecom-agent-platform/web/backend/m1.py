@@ -186,6 +186,14 @@ def _pipeline_blocks(result: dict[str, Any], state: dict) -> list[dict[str, Any]
     pf_env, pf = _stage_data(result, "profit_calculation")
     sp_env, sp = _stage_data(result, "supplier_sourcing")
 
+    if tr and tr.get("direction") == "down":
+        low = "（低样本，仅作参考）" if tr.get("low_sample") else ""
+        out.append(B.alert(
+            "warning",
+            f"趋势下行（{tr.get('growth')}%）{low}：不提前终止，继续完成其余阶段；"
+            "综合评分中趋势维度按下行计 20 分，最终推荐动作由综合评分决定。",
+        ))
+
     out.append(B.markdown("#### 关键结果"))
     if score_data:
         m_items = [("综合评分", f"{score_data['overall_score']} 分（{score_data['grade']}）"),
@@ -516,7 +524,7 @@ def build_page(state: dict) -> dict[str, Any]:
         B.field("online", "优先真实抓取", "checkbox", form_state.get("online", True),
                 help="勾选：优先请求 Amazon / Trends / 搜索建议；取消：不联网，直接使用内置样本数据"),
         B.field("use_llm", "启用 LLM", "checkbox", form_state.get("use_llm", True),
-                help="用于意图识别、报告生成、通用问答；取消则走规则 / 模板"),
+                help="用于报告生成与通用问答；取消则走模板 / 内置 FAQ。意图识别始终按关键词规则：先抓取数据，LLM 不参与判定"),
         B.field("force_refresh", "忽略缓存重新抓取", "checkbox", form_state.get("force_refresh", False),
                 help="勾选后跳过 6 小时结果缓存、短期缓存与失败负缓存，强制重新请求"),
     ], [B.button("开始调研", "m1_run", kind="primary", full=True)], layout="grid"))

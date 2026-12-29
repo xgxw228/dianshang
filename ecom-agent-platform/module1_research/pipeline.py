@@ -3,8 +3,8 @@
 固定 9 阶段顺序：市场概览 → 趋势分析 → 类目穿透 → 竞品分析 → 评论分析 → 关键词研究 → 利润测算 → 供应商寻源 → 综合评分。
 规则：
 - 每个阶段独立 try/except：单阶段失败记录 failed 并继续，不中断整体（ACC-021）；
-- 趋势方向为 down 且样本充足（非零月份占比 ≥ 60%）→ 建议放弃并跳过后续阶段（9.1.1）；
-- 趋势低样本（非零月份占比 < 60%）→ 只标「低样本」、置信度 Low，方向仅作参考，不触发提前终止；
+- 趋势方向为 down 时不再提前终止：标注风险并继续后续阶段，综合评分趋势维度按下行计 20 分（9.1.1）；
+- 趋势低样本（非零月份占比 < 60%）→ 置信度 Low，方向仅作参考；
 - 利润率 < 目标利润率（默认 25%）→ 建议调整定价或放弃并跳过后续阶段（9.1.2）；
 - 评论分析复用竞品阶段提取的 ASIN 列表；
 - 最后生成结构化报告（FR-013），提前终止时也输出已得部分并说明终止原因。
@@ -69,7 +69,7 @@ def _summary(stage_key: str, env: dict[str, Any]) -> str:
         low = ""
         if d.get("low_sample"):
             low = (f"；低样本（仅 {d.get('nonzero_points')}/{d.get('point_count')} 个月度点非零），"
-                   "方向仅参考、不触发提前终止")
+                   "方向仅参考")
         return f"{prefix}趋势{d['direction_label']}（{d['direction']}），前后半段均值变化 {d['growth']}%{low}"
     if stage_key == "category_penetration":
         return f"{prefix}返回 {len(d.get('tree', []))} 个根类目，共 {d.get('node_count', 0)} 个节点（深度 {d['depth']}）"
@@ -120,8 +120,6 @@ def _summary(stage_key: str, env: dict[str, Any]) -> str:
 
 
 def _skipped_reason(terminate_reason: Optional[str]) -> str:
-    if terminate_reason == "trend_down":
-        return "提前终止：趋势下行，建议放弃（9.1.1）"
     if terminate_reason == "profit_below_target":
         return "提前终止：利润率低于目标利润率，建议调价或放弃（9.1.2）"
     return "提前终止"
@@ -200,15 +198,8 @@ def run_pipeline(
     # 1) 市场概览
     run_stage(0, lambda: tools.market_overview(keyword, marketplace, refresh=refresh))
 
-    # 2) 趋势分析 + 趋势下行终止（低样本不终止：稀疏序列的方向不稳定）
-    st = run_stage(1, lambda: tools.trend_analysis(keyword, marketplace, refresh=refresh))
-    if st and st["status"] == "completed":
-        tr_data = st["result"]["data"]
-        if tr_data.get("direction") == "down" and not tr_data.get("low_sample"):
-            terminated = True
-            terminate_reason = "trend_down"
-            terminate_message = "趋势下行（down）：建议放弃该品类并提前终止后续调研（9.1.1）。"
-            skip_remaining(2)
+    # 2) 趋势分析（下行不再提前终止：标注风险、继续后续阶段，趋势维度在综合评分中按 20 分计）
+    run_stage(1, lambda: tools.trend_analysis(keyword, marketplace, refresh=refresh))
 
     # 3) 类目穿透
     if not terminated:
@@ -226,7 +217,7 @@ def run_pipeline(
             asins = state.get("asins") or []
             if not asins:
                 raise RuntimeError("竞品阶段未产生 ASIN，无法分析评论")
-            return tools.review_analysis(asins, marketplace, refresh=refresh)
+            return tools.review_analysis(asins, marketplace, refresh=refresh, keyword=keyword)
         run_stage(4, _review)
 
     # 6) 关键词研究
@@ -298,8 +289,13 @@ def run_pipeline(
     # 8) 供应商寻源（Amazon 商品详情页：品牌 / 店铺线索）
     if not terminated:
         def _supplier() -> dict[str, Any]:
-            comps = (state.get("competitor_analysis") or {}).get("competitors") or []
-            return tools.supplier_sourcing(keyword, marketplace=marketplace, refresh=refresh, products=comps or None)
+            comp_env = (stages[3].get("result") or {})
+            comps = ((comp_env.get("data") or {}).get("competitors") or [])
+            # 竞品阶段回退到内置样本时，样本 ASIN 不是真实商品号：不拿它生成供应商线索 / 链接
+            return tools.supplier_sourcing(
+                keyword, marketplace=marketplace, refresh=refresh,
+                products=comps or None, products_is_demo=bool(comp_env.get("is_demo")),
+            )
         run_stage(7, _supplier)
 
     # 9) 综合评分

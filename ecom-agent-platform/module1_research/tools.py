@@ -703,7 +703,7 @@ class ResearchTools:
 
             if result and result.get("trend_data"):
                 # 低样本按 trend_data 现算（不依赖上游是否带上标记）：非零月份占比 < 60% 时
-                # 方向仅作参考、置信度 Low，pipeline 不据此触发趋势下行提前终止
+                # 方向仅作参考、置信度 Low
                 sample = trend_sample_stats([float(p.get("value") or 0) for p in result["trend_data"]])
                 low = sample["low_sample"]
                 data = {
@@ -726,7 +726,7 @@ class ResearchTools:
                     note += (
                         f" 低样本：{sample['point_count']} 个月度点中仅 {sample['nonzero_points']} 个非零"
                         f"（占比 {sample['nonzero_ratio'] * 100:.1f}% < {TREND_LOW_SAMPLE_NONZERO_RATIO * 100:.0f}%），"
-                        "方向仅作参考、置信度 Low，不触发「趋势下行」提前终止。"
+                        "方向仅作参考、置信度 Low。"
                     )
                 return envelope(
                     data,
@@ -874,11 +874,12 @@ class ResearchTools:
 
     def review_analysis(
         self, asins: list[str] | str, marketplace: str = "US", max_reviews: int = 50, refresh: bool = False,
+        keyword: str = "",
     ) -> dict[str, Any]:
         if isinstance(asins, str):
             asins = [asins]
         asins = [a.strip() for a in (asins or []) if a and a.strip()]
-        params = {"asins": asins, "marketplace": marketplace, "max_reviews": max_reviews}
+        params = {"asins": asins, "marketplace": marketplace, "max_reviews": max_reviews, "keyword": keyword}
 
         def compute() -> dict[str, Any]:
             if not asins:
@@ -936,11 +937,13 @@ class ResearchTools:
                 confidence = CONF_MEDIUM
                 note = "仅抓取首个 ASIN 的评论页，样本有限。"
             else:
-                reviews = demo_data.demo_reviews(asins, max_reviews)
+                # 拿不到真实评论时按当前品类关键词生成示例评论（不再套固定品类的词句）
+                reviews = demo_data.demo_reviews(asins, max_reviews, keyword=keyword)
                 is_demo = True
                 source = "内置样本评论数据"
                 confidence = CONF_LOW
-                note = f"商品评论暂不可用（{error or '真实评论不足 5 条'}）；当前使用内置示例评论。"
+                kw_text = f"按「{keyword}」生成" if keyword else "按品类生成"
+                note = f"商品评论暂不可用（{error or '真实评论不足 5 条'}）；当前使用{kw_text}的示例评论。"
 
             data = self._analyze_reviews(asins, reviews)
             return envelope(data, source=source, confidence=confidence, is_demo=is_demo, note=note)
@@ -1184,19 +1187,28 @@ class ResearchTools:
     def supplier_sourcing(
         self, product_name: str, marketplace: str = "US", limit: int = SUPPLIER_CLUE_LIMIT,
         refresh: bool = False, products: Optional[list[dict[str, Any]]] = None,
+        products_is_demo: bool = False,
     ) -> dict[str, Any]:
         """FR-011 供应商寻源：只从 Amazon 商品详情页提取品牌 / 店铺线索。
 
         - 可传入竞品列表（products）复用已抓到的商品；否则用 Amazon 搜索前 N 个商品；
+        - 上游商品来自内置样本（products_is_demo=True）时不生成任何线索 / 链接：样本 ASIN 不是真实商品号，拼出的链接必然 404；
         - 输出线索表：名称、类型（品牌 / 店铺）、Amazon 链接、出现在哪些商品、出现次数；
         - 不含报价、MOQ、联系方式；抓不到就返回空线索并说明原因，不编造。
         """
-        params = {"product_name": product_name, "marketplace": marketplace, "limit": limit}
+        demo_input = bool(products) and bool(products_is_demo)
+        params = {
+            "product_name": product_name, "marketplace": marketplace, "limit": limit,
+            # 输入来源进缓存键：样本输入的空结果不能复用到真实输入，反之亦然
+            "products_source": "provided_demo" if demo_input else ("provided" if products else "search"),
+        }
 
         def compute() -> dict[str, Any]:
             error = ""
             items: list[dict[str, Any]] = []
-            if products:
+            if demo_input:
+                error = "上游竞品来自内置样本数据（Amazon 实时抓取未成功），不据此生成供应商线索"
+            elif products:
                 items = [dict(p) for p in products]
             elif self.online:
                 try:
@@ -1231,6 +1243,14 @@ class ResearchTools:
                              "以商品标题 + 商品链接列出（类型「商品」），点开后在卖家信息里查看真实卖家。")
                 return envelope(data, source="Amazon 商品详情页（品牌 / 店铺线索）",
                                 confidence=CONF_MEDIUM if real else CONF_LOW, is_demo=False, note=note)
+            if demo_input:
+                env = envelope(
+                    data, source="Amazon 商品详情页（品牌 / 店铺线索）", confidence=CONF_LOW, is_demo=False,
+                    note=("未生成品牌 / 店铺线索：本次竞品来自内置样本数据（Amazon 实时抓取未成功），"
+                          "不据此生成品牌、店铺或商品链接；请恢复 Amazon 抓取后重试，或在下方手动录入真实报价。"),
+                )
+                env["_short_cache"] = True
+                return env
             if not error:
                 error = "商品详情页未解析到品牌 / 店铺线索"
             env = envelope(data, source="Amazon 商品详情页（品牌 / 店铺线索）", confidence=CONF_LOW,

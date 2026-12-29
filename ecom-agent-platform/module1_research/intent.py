@@ -2,7 +2,8 @@
 
 - 意图集合：full_pipeline / market_overview / trend / competitor / profit / keyword / review /
   supplier / category / score / qna（11 类，qna 为兜底）；
-- 有 LLM 时先问 LLM（要求输出 JSON），解析失败自动降级到关键词规则并记录 llm_error（ACC-022）；
+- 意图识别只走关键词规则（规则优先）：单维度词 → 对应单工具；「产品名 / 产品名+选品/调研」→ 完整调研；
+  只有问句 / 方法问题才归 qna，由 LLM 回答（LLM 不参与意图分类，避免被判成通用问答而跳过抓取）；
 - 路由：完整调研 → Pipeline；单工具 → 对应工具；qna → 通用问答；
   单工具失败或无对应工具时降级为通用问答（degraded_from / degrade_reason）。
 """
@@ -12,7 +13,7 @@ import json
 import re
 from typing import Any, Optional
 
-from core.llm import LLMClient, LLMError
+from core.llm import LLMClient
 from core.settings import Settings, get_settings
 from module1_research import qna as qna_mod
 from module1_research.common import MARKETPLACES
@@ -61,7 +62,8 @@ _MARKET_RE = re.compile(r"(?<![A-Za-z])(US|UK|DE|JP|CA)(?![A-Za-z])")
 
 # 关键词清洗：多字填充词（不含单字，避免破坏「在线」这类关键词）
 _FILLERS = sorted({
-    "帮我", "帮忙", "给我", "我想", "我要", "请", "一下", "一个", "一次", "做一次", "查一下", "看一下", "看看",
+    "帮我", "帮忙", "给我", "我想", "我要", "请", "你好", "您好", "请问", "麻烦",
+    "一下", "一个", "一次", "做一次", "查一下", "看一下", "看看", "这个", "那个", "这款", "那款",
     "完整调研", "完整选品", "完整分析", "全面调研", "全面分析", "全流程", "选品调研", "选品报告", "选品分析",
     "调研报告", "调研一下", "调研", "完整", "全面", "选品", "分析", "报告", "生成",
     "市场概览", "市场容量", "市场规模", "价格带", "市场情况", "概览", "市场",
@@ -73,7 +75,14 @@ _FILLERS = sorted({
     "利润测算", "利润", "利润率", "佣金", "费用测算", "赚不赚钱", "测算",
     "供应商寻源", "供应商", "货源", "找厂", "1688", "阿里巴巴", "采购渠道",
     "综合评分", "评分", "打分", "得分", "查询", "怎么样", "如何", "是否值得做", "值得做", "能不能做",
+    "品类", "产品", "商品",
 }, key=len, reverse=True)
+
+# 问句 / 方法问题标记：命中就走通用问答（由 LLM 回答或内置 FAQ），不触发“先搜 Amazon / Google”。
+_QUESTION_RE = re.compile(
+    r"(怎么|如何|怎样|为什么|为何|什么|啥|哪个|哪些|哪种|哪家|吗|是否|能不能|可不可以|值不值|好不好|行不行|要不要|有没有|"
+    r"区别|方法|技巧|步骤|流程|介绍|讲讲|说说|聊聊|注意|[?？])"
+)
 
 
 def parse_json_object(raw: str) -> dict[str, Any]:
@@ -101,7 +110,8 @@ def _detect_marketplace(text: str) -> str:
     return m.group(1) if m else ""
 
 
-def extract_keyword(text: str) -> str:
+def _clean_keyword(text: str) -> str:
+    """清洗出关键词；全是填充词 / 站点词时返回空串。"""
     s = re.sub(r"在\s*(?:US|UK|DE|JP|CA|美国|英国|德国|日本|加拿大)\s*站?", " ", text)
     s = _MARKET_RE.sub(" ", s)
     for word in _MARKET_WORDS:
@@ -122,8 +132,11 @@ def extract_keyword(text: str) -> str:
             t = t.rstrip("的")
         if t:
             cleaned.append(t)
-    result = " ".join(cleaned)
-    return result or text.strip()
+    return " ".join(cleaned)
+
+
+def extract_keyword(text: str) -> str:
+    return _clean_keyword(text) or text.strip()
 
 
 def _extract_params(text: str) -> dict[str, Any]:
@@ -150,12 +163,15 @@ def rule_recognize(text: str, settings: Optional[Settings] = None) -> dict[str, 
         if any(k.lower() in lowered for k in keys):
             intent = name
             break
-    # 「无人机选品」「帮我选品宠物饮水机」这类表达是让系统去做选品调研，不是方法问答：
-    # 归到 full_pipeline；带「怎么 / 如何 / 为什么 / 什么 / 吗 / 问号」的（如「你好，怎么选品」）仍按通用问答。
-    if intent == "qna" and "选品" in raw and not re.search(r"(怎么|如何|怎样|为什么|什么|哪|吗|？|\?)", raw):
-        intent = "full_pipeline"
+    # 规则优先：没有命中单维度/完整调研关键词、也不是问句 / 方法问题时，
+    # 按「纯产品名 / 产品请求」（如「无人机」「无人机选品」「帮我看看猫砂这个品类」）走完整调研。
+    # 问句 / 方法问题（怎么 / 如何 / 为什么 / 什么 / 吗 / ？…）仍归通用问答。
+    if intent == "qna" and not _QUESTION_RE.search(raw):
+        cleaned = _clean_keyword(raw)
+        if cleaned:
+            intent = "full_pipeline"
     marketplace = _detect_marketplace(raw) or settings.default_marketplace or "US"
-    keyword = extract_keyword(raw) if intent != "qna" else raw
+    keyword = _clean_keyword(raw) if intent == "full_pipeline" else (extract_keyword(raw) if intent != "qna" else raw)
     return {
         "intent": intent,
         "keyword": keyword,
@@ -168,59 +184,16 @@ def rule_recognize(text: str, settings: Optional[Settings] = None) -> dict[str, 
     }
 
 
-_LLM_SYSTEM = (
-    "你是跨境电商选品助手的意图分类器。把用户输入分类为以下 intent 之一：\n"
-    "full_pipeline（完整调研/全流程）、market_overview（市场概览）、trend（趋势）、competitor（竞品）、"
-    "profit（利润测算）、keyword（关键词）、review（评论）、supplier（供应商）、category（类目）、"
-    "score（综合评分）、qna（通用问答，无法归类时用这个）。\n"
-    "注意：用户说「<产品>选品」「帮我选品 / 选一下 <产品>」「想做 <产品>」是在要求做选品调研，"
-    "归 full_pipeline（keyword 填产品名）；只有问选品方法/指标（如「怎么选品」「选品看什么」）才归 qna。\n"
-    "同时提取：keyword（核心品类关键词，尽量短的名词短语，不含站点和动词）；"
-    "marketplace（US/UK/DE/JP/CA，未提及输出空字符串）；additional_params（对象，如售价、成本等数字，可为空对象）。\n"
-    "只输出一个 JSON 对象，不要任何解释或 Markdown："
-    '{"intent":"...","keyword":"...","marketplace":"...","additional_params":{}}'
-)
-
-
 def recognize_intent(
     text: str, llm: Optional[LLMClient] = None, settings: Optional[Settings] = None
 ) -> dict[str, Any]:
-    settings = settings or get_settings()
-    rule = rule_recognize(text, settings)
-    if llm is None or not getattr(llm, "available", False):
-        return rule
+    """意图识别只走关键词规则（2026-12-29 起）。
 
-    try:
-        raw = llm.chat(
-            [{"role": "system", "content": _LLM_SYSTEM}, {"role": "user", "content": text}],
-            temperature=0.0, max_tokens=200,
-        )
-        parsed = parse_json_object(raw or "")
-        intent = str(parsed.get("intent", "")).strip()
-        if intent not in INTENTS:
-            raise ValueError(f"未知意图: {intent!r}")
-        keyword = str(parsed.get("keyword") or "").strip() or rule["keyword"]
-        market = str(parsed.get("marketplace") or "").strip().upper()
-        if market and market not in MARKETPLACES:
-            raise ValueError(f"未知站点: {market!r}")
-        params = parsed.get("additional_params")
-        if not isinstance(params, dict):
-            params = {}
-        merged_params = {**rule["additional_params"], **params}
-        return {
-            "intent": intent,
-            "keyword": keyword,
-            "marketplace": market or rule["marketplace"],
-            "marketplace_explicit": bool(market) or rule["marketplace_explicit"],
-            "additional_params": merged_params,
-            "method": "llm",
-            "llm_error": None,
-            "raw_input": rule["raw_input"],
-        }
-    except (LLMError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        fallback = dict(rule)
-        fallback["llm_error"] = f"{type(exc).__name__}: {exc}"
-        return fallback
+    LLM 不再参与意图分类：避免「判成通用问答就不搜 Amazon / Google，直接由大模型泛答」。
+    规则明确命中单维度或产品请求后直接路由去抓数据；只有问句 / 方法问题（qna）才由 LLM 回答。
+    llm 参数保留仅为兼容既有调用签名。
+    """
+    return rule_recognize(text, settings)
 
 
 # ---------------- FR-002 意图路由 ----------------
@@ -238,7 +211,7 @@ def _single_tool(intent: str, keyword: str, marketplace: str, params: dict[str, 
         asins = comp["data"].get("asins", [])[:5]
         if not asins:
             raise RuntimeError("竞品阶段未产生 ASIN，无法分析评论")
-        return tools.review_analysis(asins, marketplace, refresh=refresh)
+        return tools.review_analysis(asins, marketplace, refresh=refresh, keyword=keyword)
     if intent == "keyword":
         return tools.keyword_research(keyword, marketplace, refresh=refresh)
     if intent == "profit":

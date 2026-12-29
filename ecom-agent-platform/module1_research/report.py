@@ -145,7 +145,7 @@ def _sec_summary(ctx: dict[str, Any]) -> str:
         low_tag = "【低样本，仅参考】" if trend.get("low_sample") else ""
         ev_rows.append(_evidence_row(ctx, "trend_analysis", f"趋势方向 {trend['direction_label']}（{trend['direction']}）{low_tag}",
                                      f"前后半段平均热度变化 {trend['growth']}%"
-                                     + (f"；非零月份 {trend.get('nonzero_points')}/{trend.get('point_count')}，方向不触发提前终止"
+                                     + (f"；非零月份 {trend.get('nonzero_points')}/{trend.get('point_count')}，方向仅作参考"
                                         if trend.get("low_sample") else "")))
     if profit:
         ev_rows.append(_evidence_row(ctx, "profit_calculation", f"净利润 ${profit['net_profit']}，利润率 {profit['profit_margin']}%",
@@ -205,18 +205,20 @@ def _sec_trend(ctx: dict[str, Any]) -> str:
     rows = [
         _evidence_row(ctx, key, f"趋势方向：{tr['direction_label']}（{tr['direction']}）" + ("【低样本，仅参考】" if low else ""),
                       f"前后半段均值比较：后半段均值 > 前半段 × 1.1 判上升，< × 0.9 判下降；本次变化率 {tr['growth']}%"
-                      + ("；低样本方向仅作参考、不触发趋势下行提前终止" if low else "")),
+                      + ("；低样本方向仅作参考" if low else "")),
         _evidence_row(ctx, key, f"增长率 {tr['growth']}%（同比口径 {tr['yoy_growth']}%）",
                       "变化率 =（后半段平均热度 − 前半段平均热度）÷ 前半段平均热度 × 100%（并非严格同比）"),
         _evidence_row(ctx, key, f"峰值月份：{peaks}", f"时间范围 {tr['timeframe']}，共 {len(tr['trend_data'])} 个月度数据点"),
         _evidence_row(ctx, key, f"样本质量：{'低样本' if low else '正常'}（{nonzero}/{point_count} 个月度点非零，非零占比 {ratio * 100:.1f}%）",
-                      (f"非零占比 {ratio * 100:.1f}% < {thresh:.0f}%：方向仅作参考、置信度 Low，不触发趋势下行提前终止"
+                      (f"非零占比 {ratio * 100:.1f}% < {thresh:.0f}%：方向仅作参考、置信度 Low"
                        if low else f"非零占比 ≥ {thresh:.0f}%，方向可用于趋势判断")),
     ]
     note = "\n> 注：Google Trends 热度为相对指数（0–100），只反映相对热度变化，不等于搜索量或销量；只按数据描述，不做过度推断。"
     if low:
         note += (f" 本次序列为低样本（{nonzero}/{point_count} 个非零，占比 {ratio * 100:.1f}% < {thresh:.0f}%），"
-                 "方向仅作参考，不触发「趋势下行」提前终止。")
+                 "方向仅作参考、置信度 Low。")
+    if tr.get("direction") == "down":
+        note += " 趋势方向为下行：按 9.1.1 继续完成后续阶段，趋势维度在综合评分中计 20 分（满分 100）。"
     note += "\n"
     return "## 三、趋势分析\n\n" + _table(["结论", "证据", "来源", "置信度", "数据更新时间"], rows) + "\n" + note
 
@@ -340,6 +342,7 @@ def _sec_supplier(ctx: dict[str, Any]) -> str:
     if _data(ctx, key) is None:
         return "## 八、供应商信息\n\n" + _missing_note(ctx, key, "供应商寻源") + "\n"
     sp = _data(ctx, key)
+    sp_env = _env(ctx, key) or {}
     clues = sp.get("clues") or []
     if clues:
         rows = [_evidence_row(
@@ -352,7 +355,8 @@ def _sec_supplier(ctx: dict[str, Any]) -> str:
               "；".join((c.get("appear_in") or [])[:3])] for c in clues[:5]],
         )
     else:
-        rows = [_evidence_row(ctx, key, "未取得品牌 / 店铺线索", "Amazon 商品详情页未解析到品牌 / 店铺字段，或商品列表不可用")]
+        rows = [_evidence_row(ctx, key, "未取得品牌 / 店铺线索",
+                              sp_env.get("note") or "Amazon 商品详情页未解析到品牌 / 店铺字段，或商品列表不可用")]
         detail = "（暂无品牌 / 店铺线索）"
     return ("## 八、供应商信息\n\n"
             + _table(["结论", "证据", "来源", "置信度", "数据更新时间"], rows)
@@ -388,7 +392,10 @@ def _sec_next_steps(ctx: dict[str, Any]) -> str:
     if score:
         rec = score["recommendation"]
         if rec == "go":
-            steps.append("进入打样：向推荐供应商索取样品，核验交期、合规与质量；先小批量试单验证转化与评论。")
+            if suppliers and suppliers.get("clues"):
+                steps.append("进入打样：向推荐供应商索取样品，核验交期、合规与质量；先小批量试单验证转化与评论。")
+            else:
+                steps.append("进入打样：先确认供应商（如从 Amazon 品牌 / 店铺线索或线下询价）再索取样品，核验交期、合规与质量；先小批量试单验证转化与评论。")
         elif rec == "caution":
             weak = min(score["score_breakdown"], key=lambda d: score["score_breakdown"][d]["score"])
             steps.append(f"谨慎推进：先补齐最弱维度「{score['score_breakdown'][weak]['label']}」的真实信息，再决定是否打样。")
@@ -486,7 +493,8 @@ def generate_report(ctx: dict[str, Any], llm: Optional[LLMClient] = None) -> dic
 
     system = (
         "你是跨境电商选品分析报告撰写助手。只允许使用用户提供的 JSON 数据，禁止编造数字或结论；"
-        "数据缺失或阶段 skipped/failed 时明确写「未产生数据，不做推断」。"
+        "所有数字必须逐字来自 JSON 的 data / summary / note 字段，禁止自行估算、换算、外推或补充 JSON 里没有的数字，"
+        "JSON 没有的数字写「未提供」；数据缺失或阶段 skipped/failed 时明确写「未产生数据，不做推断」。"
         "必须按以下十个二级标题输出 Markdown（标题文字保持一致）：\n"
         "## 一、执行摘要\n## 二、市场概览\n## 三、趋势分析\n## 四、竞品分析\n## 五、利润测算\n"
         "## 六、关键词策略\n## 七、评论洞察\n## 八、供应商信息\n## 九、综合评分与建议\n## 十、下一步行动建议\n"
