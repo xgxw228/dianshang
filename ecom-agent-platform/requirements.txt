@@ -1,4 +1,7 @@
+# 根目录 amazon_crawler_app.py / google_trends_demo.py 两个独立演示脚本需要 streamlit（平台本体已不再使用）
 streamlit>=1.40
+fastapi>=0.110
+uvicorn>=0.29
 pandas>=2.2
 plotly>=5.20
 beautifulsoup4>=4.12

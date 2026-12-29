@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>米提亚跨境电商 Agent 平台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23ff6a00'/%3E%3Ctext x='32' y='44' font-size='34' text-anchor='middle' fill='white' font-family='PingFang SC,Microsoft YaHei,sans-serif' font-weight='700'%3E%E7%B1%B3%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-logo">米</div>
+        <div class="brand-text">
+          <div class="brand-name">米提亚跨境电商</div>
+          <div class="brand-sub">Agent 平台 · MITIA</div>
+        </div>
+      </div>
+      <nav class="nav" id="nav" aria-label="功能导航"></nav>
+      <div class="side-foot">
+        <div class="side-foot-label">本地缓存</div>
+        <button class="side-btn" id="clear-cache-btn" type="button">清空本地缓存</button>
+        <div class="side-foot-note">内存 / 结果缓存 / 品牌缓存 / 失败负缓存</div>
+      </div>
+    </aside>
+    <div class="shell">
+      <header class="topbar">
+        <button class="menu-btn" id="menu-btn" type="button" aria-label="展开导航">☰</button>
+        <div class="crumb">
+          <span class="crumb-brand">米提亚工作台</span>
+          <span class="crumb-sep">/</span>
+          <span id="crumb-section">—</span>
+          <span class="crumb-sep">/</span>
+          <span id="crumb-page" class="crumb-current">—</span>
+        </div>
+        <div class="top-chips">
+          <span class="chip">前后端分离 · API 驱动</span>
+          <span class="chip chip-warn">未知项不按 0 · 写操作走审批</span>
+        </div>
+      </header>
+      <main class="main">
+        <div id="content" class="content"></div>
+      </main>
+    </div>
+  </div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="loading" class="loading hidden">
+    <div class="loading-box"><div class="spinner"></div><span id="loading-text">加载中…</span></div>
+  </div>
+  <script src="/assets/charts.js"></script>
+  <script src="/assets/md.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>
