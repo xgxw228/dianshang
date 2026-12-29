@@ -205,7 +205,7 @@
         const val = r[c.key];
         if (c.link && val) {
           const a = document.createElement('a');
-          a.href = val; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = '打开链接';
+          a.href = val; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = c.link_text || '打开链接';
           td.appendChild(a);
         } else {
           td.textContent = (val === undefined || val === null || val === '') ? '—' : String(val);

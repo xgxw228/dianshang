@@ -49,6 +49,20 @@ class FakeLLM:
         return r
 
 
+class FakeStoreClueCrawler:
+    """固定返回店铺线索的假抓取器（验证供应商线索链接构造，不发网络请求）。"""
+    last_error = ""
+
+    def __init__(self, store_url: str):
+        self.store_url = store_url
+        self.calls = 0
+
+    def fetch_store_clue(self, asin: str, marketplace: str = "US"):
+        self.calls += 1
+        return {"brand": "HASAKEE", "store_name": "HASAKEE", "kind": "店铺",
+                "store_url": self.store_url}, ""
+
+
 class FakeAmazon:
     """假 Amazon 抓取器：返回 6 条结构完整的商品，用于缓存 / 真实优先测试。"""
 
@@ -300,6 +314,36 @@ class TestTools(unittest.TestCase):
         self.assertNotIn("price", clues[0])
         self.assertNotIn("min_order_qty", clues[0])
 
+    def test_supplier_store_link_opens_seller_keyword_search(self):
+        seller_url = ("https://www.amazon.com/gp/help/seller/at-a-glance.html"
+                      "?ie=UTF8&seller=A2DF9ZMI6ZIMUI")
+        fake = FakeStoreClueCrawler(seller_url)
+        tools = ResearchTools(online=True, amazon=fake, result_cache=False)
+        products = [{"asin": "B07T2P9ZGH", "title": "Q9s Drone for Kids", "brand": "HASAKEE",
+                     "product_url": "https://www.amazon.com/dp/B07T2P9ZGH"}]
+        env = tools.supplier_sourcing("无人机", "US", products=products)
+        clue = env["data"]["clues"][0]
+        self.assertEqual(clue["name"], "HASAKEE")
+        self.assertEqual(clue["kind"], "店铺")
+        # 店铺行主链接：该卖家 + 当前关键词的搜索页（不再跳到卖家资料 / 门店首页）
+        self.assertEqual(
+            clue["amazon_url"],
+            "https://www.amazon.com/s?k=%E6%97%A0%E4%BA%BA%E6%9C%BA&me=A2DF9ZMI6ZIMUI",
+        )
+        self.assertNotIn("at-a-glance", clue["amazon_url"])
+        # 同时保留代表商品详情页与原始卖家页，供二次查看
+        self.assertEqual(clue["product_url"], "https://www.amazon.com/dp/B07T2P9ZGH")
+        self.assertEqual(clue["store_url"], seller_url)
+
+    def test_supplier_store_without_seller_id_falls_back_to_product_link(self):
+        fake = FakeStoreClueCrawler("https://www.amazon.com/sp?sellerpage=unknown")
+        tools = ResearchTools(online=True, amazon=fake, result_cache=False)
+        products = [{"asin": "B07T2P9ZGH", "title": "Q9s Drone for Kids", "brand": "HASAKEE"}]
+        env = tools.supplier_sourcing("无人机", "US", products=products)
+        clue = env["data"]["clues"][0]
+        self.assertEqual(clue["seller_id"], "")
+        self.assertEqual(clue["amazon_url"], "https://www.amazon.com/dp/B07T2P9ZGH")
+
     def test_supplier_clues_fallback_to_product_link_when_no_brand_or_store(self):
         tools = ResearchTools(online=False)
         products = [
@@ -452,6 +496,15 @@ class TestPipeline(unittest.TestCase):
         sample_text = " ".join(x["text"] for x in stages["review_analysis"]["result"]["data"]["sample_reviews"])
         self.assertIn("宠物饮水机", sample_text)
         self.assertNotIn("水泵", sample_text)
+
+    def test_result_page_has_no_trend_down_warning_banner(self):
+        from web.backend import m1 as m1_web
+
+        res = run_pipeline("宠物饮水机", "US", tools=DownTrendTools(), use_llm_report=False)
+        blocks = m1_web._pipeline_blocks(res, {"m1_manual_quotes": [], "m1_handoff": None})
+        text = json.dumps(blocks, ensure_ascii=False)
+        self.assertNotIn("按下行计 20 分", text)
+        self.assertNotIn("最终推荐动作由综合评分决定", text)
 
     def test_acc007_report_sections_and_evidence_fields(self):
         report = self.result["report"]

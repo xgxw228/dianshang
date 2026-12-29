@@ -350,9 +350,9 @@ def _sec_supplier(ctx: dict[str, Any]) -> str:
             f"来自 Amazon 商品详情页（查看前 {sp.get('checked_products', 0)} 个商品）；仅含品牌 / 店铺名、链接与出现在哪些商品，不含报价、MOQ 与联系方式",
         )]
         detail = _table(
-            ["品牌 / 店铺", "类型", "Amazon 链接", "出现商品数", "出现在哪些商品（前 3 个）"],
-            [[c.get("name", ""), c.get("kind", ""), c.get("amazon_url", ""), c.get("count", 0),
-              "；".join((c.get("appear_in") or [])[:3])] for c in clues[:5]],
+            ["品牌 / 店铺", "类型", "Amazon 链接", "代表商品", "出现商品数", "出现在哪些商品（前 3 个）"],
+            [[c.get("name", ""), c.get("kind", ""), c.get("amazon_url", ""), c.get("product_url", ""),
+              c.get("count", 0), "；".join((c.get("appear_in") or [])[:3])] for c in clues[:5]],
         )
     else:
         rows = [_evidence_row(ctx, key, "未取得品牌 / 店铺线索",

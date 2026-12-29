@@ -186,14 +186,6 @@ def _pipeline_blocks(result: dict[str, Any], state: dict) -> list[dict[str, Any]
     pf_env, pf = _stage_data(result, "profit_calculation")
     sp_env, sp = _stage_data(result, "supplier_sourcing")
 
-    if tr and tr.get("direction") == "down":
-        low = "（低样本，仅作参考）" if tr.get("low_sample") else ""
-        out.append(B.alert(
-            "warning",
-            f"趋势下行（{tr.get('growth')}%）{low}：不提前终止，继续完成其余阶段；"
-            "综合评分中趋势维度按下行计 20 分，最终推荐动作由综合评分决定。",
-        ))
-
     out.append(B.markdown("#### 关键结果"))
     if score_data:
         m_items = [("综合评分", f"{score_data['overall_score']} 分（{score_data['grade']}）"),
@@ -322,13 +314,19 @@ def _pipeline_blocks(result: dict[str, Any], state: dict) -> list[dict[str, Any]
         if clues:
             t4.append(B.table(
                 [{"key": "name", "label": "品牌 / 店铺"}, {"key": "kind", "label": "类型"},
-                 {"key": "amazon_url", "label": "Amazon 链接", "link": True},
+                 {"key": "amazon_url", "label": "Amazon 链接", "link": True, "link_text": "查看商品"},
+                 {"key": "product_url", "label": "代表商品", "link": True, "link_text": "商品详情"},
                  {"key": "count", "label": "出现商品数"}, {"key": "appear_text", "label": "出现在哪些商品"}],
                 [{"name": c.get("name", ""), "kind": c.get("kind", ""), "amazon_url": c.get("amazon_url", ""),
-                  "count": c.get("count", 0), "appear_text": "；".join((c.get("appear_in") or [])[:3])}
+                  "product_url": c.get("product_url", ""), "count": c.get("count", 0),
+                  "appear_text": "；".join((c.get("appear_in") or [])[:3])}
                  for c in clues],
             ))
-            t4.append(B.caption("线索来自 Amazon 商品详情页，仅含品牌 / 店铺名、链接与出现商品；类型「商品」= 未能取到店铺名或品牌，只给商品链接，点开可在卖家信息里查看真实卖家；不含报价、MOQ 与联系方式。"))
+            t4.append(B.caption("线索来自 Amazon 商品详情页，仅含品牌 / 店铺名、链接与出现商品；"
+                                "「查看商品」对店铺为「该卖家 + 当前关键词」的 Amazon 搜索结果页（直接看到本品类商品，"
+                                "不会落到可能默认展示其他品类的卖家门店首页），对品牌为品牌页 / 代表商品页；"
+                                "「商品详情」直接打开代表商品详情页。类型「商品」= 未能取到店铺名或品牌，只给商品链接；"
+                                "不含报价、MOQ 与联系方式。"))
         else:
             t4.append(B.alert("info", sp_env.get("note") or "未取得品牌 / 店铺线索。"))
     else:

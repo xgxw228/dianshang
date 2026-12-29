@@ -15,6 +15,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
+from urllib.parse import quote_plus
 
 from core.settings import Settings, get_settings
 from module1_research import demo_data
@@ -1117,15 +1118,18 @@ class ResearchTools:
     # ---------- FR-011 供应商寻源（Amazon 商品详情页：品牌 / 店铺线索） ----------
 
     def _fetch_supplier_clues(self, products: list[dict[str, Any]], marketplace: str,
-                              limit: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
+                              limit: int, keyword: str = "") -> tuple[list[dict[str, Any]], dict[str, int]]:
         """从商品列表提取品牌 / 店铺线索：按店铺或品牌聚合，每条含名称、Amazon 链接、出现在哪些商品。
 
         - 商品已带品牌时先记下；同时读详情页拿店铺名 / 卖家名 / 店铺链接（并发、短重试）；
         - 详情页取不到时退回商品自带品牌；
+        - 店铺线索的 amazon_url 优先给「该卖家 + 当前关键词」的 Amazon 搜索页（直接看到本品类商品，
+          避免落到默认展示其他品类的卖家门店首页）；另给 product_url（代表商品详情页）兜底；
         - 不产出报价、MOQ、联系方式（Amazon 不提供这些字段，不编造）。
         """
         domain = MARKETPLACES.get(marketplace, MARKETPLACES["US"])["domain"]
         base_url = f"https://www.amazon.{domain}"
+        kw_q = quote_plus(str(keyword or "").strip())
         items = [p for p in (products or []) if p.get("asin")][:limit]
         if not items:
             return [], {"checked": 0, "detail_ok": 0, "detail_failed": 0}
@@ -1158,21 +1162,39 @@ class ResearchTools:
             brand = str(clue.get("brand") or p.get("brand") or "").strip()
             brand = "" if brand in ("未知品牌", "未知") else brand
             title = str(p.get("title") or asin)
+            product_url = str(p.get("product_url") or f"{base_url}/dp/{asin}")
             name = str(clue.get("store_name") or brand).strip()
+            seller_id = ""
+            store_url = ""
+            seller_search = ""
             if name:
                 kind = str(clue.get("kind") or ("品牌" if name == brand else "店铺"))
-                url = str(clue.get("store_url") or p.get("product_url") or f"{base_url}/dp/{asin}")
+                store_url = str(clue.get("store_url") or "").strip()
+                # 优先取查询参数里的 seller=ID；兼容 /seller/<ID> 路径形式（避免误匹配 /seller/at-a-glance 这类路径）
+                m_seller = (re.search(r"[?&]seller=([A-Za-z0-9]+)", store_url)
+                            or re.search(r"/seller/([A-Za-z0-9]{8,})", store_url))
+                seller_id = m_seller.group(1) if m_seller else ""
+                if kind != "品牌" and seller_id and kw_q:
+                    seller_search = f"{base_url}/s?k={kw_q}&me={seller_id}"
+                # 店铺行：优先该卖家 + 当前关键词的搜索页；取不到卖家 ID 时退回代表商品页，
+                # 不直接跳卖家门店首页（门店默认品类可能与本品类无关，如卖家同时卖服饰）
+                if kind != "品牌":
+                    url = seller_search or product_url
+                else:
+                    url = store_url or product_url
             else:
                 # 既没有店铺名也没有品牌：不丢行、不编供应商名，给「商品」级线索（标题 + 商品链接），
                 # 点开 Amazon 商品页可在卖家信息里看到真实卖家，避免整张表空白。
                 fallback += 1
                 name = title[:60]
                 kind = "商品"
-                url = str(p.get("product_url") or f"{base_url}/dp/{asin}")
+                url = product_url
             key = name.casefold()
             g = groups.get(key)
             if g is None:
                 groups[key] = {"name": name, "kind": kind, "amazon_url": url,
+                               "product_url": product_url, "store_url": store_url,
+                               "seller_id": seller_id, "seller_search_url": seller_search,
                                "appear_in": [title], "asins": [asin], "count": 1}
             else:
                 g["count"] += 1
@@ -1201,6 +1223,8 @@ class ResearchTools:
             "product_name": product_name, "marketplace": marketplace, "limit": limit,
             # 输入来源进缓存键：样本输入的空结果不能复用到真实输入，反之亦然
             "products_source": "provided_demo" if demo_input else ("provided" if products else "search"),
+            # 链接口径变了（店铺行改为卖家 + 关键词搜索页，并新增 product_url）：旧盘缓存自动作废
+            "clue_schema": 2,
         }
 
         def compute() -> dict[str, Any]:
@@ -1223,7 +1247,7 @@ class ResearchTools:
             else:
                 error = "离线模式（未抓取 Amazon 商品页）"
 
-            rows, info = self._fetch_supplier_clues(items, marketplace, limit)
+            rows, info = self._fetch_supplier_clues(items, marketplace, limit, keyword=product_name)
             data = {
                 "product_name": product_name,
                 "marketplace": marketplace,
